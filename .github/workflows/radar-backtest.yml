@@ -1,0 +1,184 @@
+name: Radar Lab - Historical Backtest
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Prepare standalone research
+        shell: bash
+        run: |
+          cat > backtest.py <<'PY_RESEARCH'
+          """Read-only historical research pilot. Standard library only."""
+          import csv, datetime as dt, io, itertools, json, math, os, statistics, time, zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode
+
+          SYMBOLS = "DASH PEPE XLM HOME NOICE SKYAI TIA ORCA PARTI POL TRB CFG MET EUL WOO ARB OP APT SUI FIL".split()
+          BASE = "https://data.binance.vision/data/spot/monthly/klines"
+          STEP = 300
+          DAY = 86400
+          # Fixed before downloading results; not a point-in-time market-wide universe.
+          POLICIES = list(itertools.product((2,3,5,8),(.10,.15,.25),(1.5,3.0)))
+          MIN_TRAIN = 30
+
+          def utc(ts): return dt.datetime.fromtimestamp(ts,dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+          def months(count=6):
+              d=dt.datetime.now(dt.timezone.utc)
+              return [(d.year+(d.month-1-i)//12,(d.month-1-i)%12+1) for i in range(count,0,-1)]
+          def month_start(ym): return int(dt.datetime(*ym,1,tzinfo=dt.timezone.utc).timestamp())
+          def timestamp(x):
+              n=int(x)
+              return n//(1000000 if n>10**14 else 1000)
+          def parse_row(row):
+              t=timestamp(row[0]); o,h,l,c,q,b=map(float,(row[1],row[2],row[3],row[4],row[7],row[10]))
+              if t%STEP or not all(map(math.isfinite,(o,h,l,c,q,b))) or not (0<l<=min(o,c)<=max(o,c)<=h and 0<=b<=q+0.01):
+                  raise ValueError("invalid candle")
+              return t,o,h,l,c,q,2*b-q
+          def download(job):
+              sym,ym=job; y,m=ym; date=f"{y:04d}-{m:02d}"
+              url=f"{BASE}/{sym}/5m/{sym}-5m-{date}.zip"
+              try:
+                  with urlopen(Request(url,headers={"User-Agent":"RadarResearch/1.0"}),timeout=20) as r:
+                      data=r.read(10_000_001)
+                  if len(data)>10_000_000: raise ValueError("archive too large")
+                  with zipfile.ZipFile(io.BytesIO(data)) as z:
+                      names=[n for n in z.namelist() if n.endswith(".csv")]
+                      if len(names)!=1:raise ValueError("unexpected archive")
+                      with z.open(names[0]) as f:
+                          rows=[]
+                          for row in csv.reader(io.TextIOWrapper(f,encoding="utf-8-sig")):
+                              if row[0] in ("open_time","Open time"):continue
+                              rows.append(parse_row(row))
+                  if not rows:raise ValueError("empty archive")
+                  return job,rows,"ok"
+              except Exception as e:
+                  return job,[],f"{type(e).__name__}: {getattr(e,'code','')}".strip()
+
+          def pct(a,b):return 100*(b/a-1)
+          def observations(rows,cut):
+              # Missing candles invalidate any lookback or future interval that crosses them.
+              rows=sorted({r[0]:r for r in rows}.values())
+              # Evaluation every 15 minutes; 7d historical hourly windows + 24h future.
+              prefix=[0.0]; flows=[0.0]; gaps=[0]
+              for i,r in enumerate(rows):
+                  prefix.append(prefix[-1]+r[5]);flows.append(flows[-1]+r[6])
+                  gaps.append(gaps[-1]+int(i>0 and r[0]-rows[i-1][0]!=STEP))
+              out=[]
+              for i in range(2028,len(rows)-288):
+                  if rows[i][0]%(3*STEP)!=2*STEP:continue
+                  # 168 disjoint preceding hours + current hour; no future information in features.
+                  if gaps[i+289]!=gaps[i-2028+1]:continue
+                  t=rows[i][0]+STEP
+                  if t<cut<=t+DAY:continue
+                  if t>=cut and rows[i][0]<cut:continue
+                  close=rows[i][4]; daily=rows[i-287:i+1]
+                  if pct(min(x[3] for x in daily),max(x[2] for x in daily))>=20:continue
+                  q24=prefix[i+1]-prefix[i-287]
+                  if q24<500000:continue
+                  start=i-11; change=pct(rows[start][1],close)
+                  if abs(change)>3:continue
+                  vol=prefix[i+1]-prefix[start]
+                  if vol<10000:continue
+                  med=statistics.median(prefix[start-j*12]-prefix[start-(j+1)*12] for j in range(168))
+                  if med<=0:continue
+                  ratio=vol/med; flow=(flows[i+1]-flows[start])/vol
+                  # Entry proxy: next candle open; outcomes are measured strictly after signal.
+                  future=rows[i+1:i+289]; entry=future[0][1]
+                  h4=max(x[2] for x in future[:48]);h24=max(x[2] for x in future)
+                  low=min(x[3] for x in future)
+                  out.append(dict(t=t,split="train" if t<cut else "test",ratio=ratio,flow=flow,change=change,entry=entry,
+                                  max4=pct(entry,h4),max24=pct(entry,h24),min24=pct(entry,low),ret4=pct(entry,future[47][4])-.2))
+              return out
+          def evaluate(data,split,policy=None):
+              # Same 24h cooldown for all rules/control; avoids overlapping outcome windows per symbol.
+              last={};selected=[]
+              for sym,r in data:
+                  if r["split"]!=split:continue
+                  if policy and not (r["ratio"]>=policy[0] and r["flow"]>=policy[1] and abs(r["change"])<=policy[2]):continue
+                  if r["t"]-last.get(sym,-10**12)<DAY:continue
+                  last[sym]=r["t"];selected.append((sym,r))
+              n=len(selected)
+              if not n:return dict(n=0,hit=None,h4=None,loss=None,ret=None,draw=None,symbols=0),selected
+              rs=[r for _,r in selected]
+              return dict(n=n,hit=sum(r["max24"]>=20 for r in rs)/n,h4=sum(r["max4"]>=10 for r in rs)/n,
+                          loss=sum(r["ret4"]<0 for r in rs)/n,ret=statistics.mean(r["ret4"] for r in rs),
+                          draw=statistics.median(r["min24"] for r in rs),symbols=len({s for s,_ in selected})),selected
+          def wilson(p,n):
+              z=1.96
+              return (p+z*z/(2*n)-z*math.sqrt(p*(1-p)/n+z*z/(4*n*n)))/(1+z*z/n)
+          def choose(data):
+              ranked=[]
+              for p in POLICIES:
+                  m,_=evaluate(data,"train",p)
+                  if m["n"]>=MIN_TRAIN and m["symbols"]>=3:
+                      ranked.append((wilson(m["hit"],m["n"]),m["ret"],p,m))
+              return max(ranked,key=lambda x:(x[0],x[1])) if ranked else None
+          def describe(m):
+              if not m["n"]:return "N=0; veri/sinyal yok."
+              return (f"N={m['n']} ({m['symbols']} coin) | 24s +%20 zirve: %{m['hit']*100:.2f} | 4s +%10 zirve: %{m['h4']*100:.2f} "
+                      f"| 4s ort. getiri (varsayımsal %0,2 maliyet): %{m['ret']:+.2f} | 4s negatif: %{m['loss']*100:.2f} | 24s medyan dip: %{m['draw']:+.2f}")
+          def send(msg):
+              tok=os.getenv("TELEGRAM_BOT_TOKEN");chat=os.getenv("TELEGRAM_CHAT_ID")
+              if not tok or not chat:return
+              try:
+                  req=Request("https://api.telegram.org/bot"+tok+"/sendMessage",data=urlencode({"chat_id":chat,"text":msg[:3900]}).encode())
+                  with urlopen(req,timeout=15) as r:
+                      if not json.load(r).get("ok"):raise ValueError()
+                  print("Telegram raporu gönderildi.")
+              except Exception:print("Telegram raporu gönderilemedi; Actions çıktısından raporu indir.")
+          def main():
+              ms=months();cut=month_start(ms[4]);jobs=[(s+"USDT",m) for s in SYMBOLS for m in ms]
+              data=[];coverage=[];group={}
+              with ThreadPoolExecutor(max_workers=4) as pool:
+                  for (sym,ym),rows,status in pool.map(download,jobs):
+                      coverage.append([sym,f"{ym[0]:04d}-{ym[1]:02d}",len(rows),status])
+                      group.setdefault(sym,[]).extend(rows)
+              for sym,rows in group.items():
+                  data.extend((sym,r) for r in observations(rows,cut))
+              os.makedirs("research-output",exist_ok=True)
+              with open("research-output/coverage.csv","w",newline="") as f:
+                  w=csv.writer(f);w.writerow(["symbol","month","candles","status"]);w.writerows(coverage)
+              ok=sum(c[3]=="ok" for c in coverage)
+              report=[f"RADAR LAB V1 | {ms[0][0]}-{ms[0][1]:02d} – {ms[-1][0]}-{ms[-1][1]:02d}",
+                      f"Arşiv: {ok}/{len(jobs)} ay/çift; {sum(bool(v) for v in group.values())}/{len(group)} çiftte veri.",
+                      f"Eğitim/test kesimi: {utc(cut)} (24s sınır temizliği).",f"Uygun değerlendirme noktası: {len(data)}",
+                      "Pilot: 20 sabit CEX sembolü, 5dk mum, 15dk kontrol, 7g medyan saatlik hacim, tek borsa. DEX/OOI/funding/balina yok."]
+              base,_=evaluate(data,"test");report.append("Test Kontrol: "+describe(base))
+              fixed=(3,.15,3.0);fm,fs=evaluate(data,"test",fixed);report.append("Test sabit kural: "+describe(fm))
+              best=choose(data);selected=[]
+              if best:
+                  _,_,p,train=best;test,selected=evaluate(data,"test",p)
+                  report.extend([f"Eğitimde seçilen kural: hacim ≥{p[0]}x, agresif net oran ≥%{p[1]*100:.0f}, |1s değişim|≤%{p[2]}",
+                                 "Eğitim: "+describe(train),"Dokunulmamış test: "+describe(test)])
+                  if test["n"]<30:report.append("Test örneği az; güvenilir sonuç çıkarılamaz.")
+              else:report.append("Eğitim örneği yetersiz; optimize edilmiş kural seçilmedi.")
+              report.append("Zirve, satılabilir garanti getiri değildir. Gerçekleşebilirlik, kayma ve derinlik test edilmedi. Sabit evren seçilim yanlı; coinler korelasyonlu. Model otomatik devreye alınmaz.")
+              for name,events in (("fixed_test",fs),("selected_test",selected)):
+                  with open(f"research-output/{name}.csv","w",newline="") as f:
+                      w=csv.writer(f);w.writerow(["symbol","signal_utc","ratio","flow","change","entry_proxy","max4","max24","min24","ret4_net_proxy"])
+                      for sym,r in events:w.writerow([sym,utc(r["t"]),*[r[k] for k in ("ratio","flow","change","entry","max4","max24","min24","ret4")]])
+              msg="\n".join(report).replace("OOI","OI")
+              with open("research-output/report.txt","w") as f:f.write(msg+"\n")
+              print(msg);send(msg)
+              if not data:raise SystemExit("No usable data; inspect coverage.csv")
+          if __name__=="__main__":main()
+          PY_RESEARCH
+          python3 -m py_compile backtest.py
+      - name: Download archives and evaluate
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 -u backtest.py
+      - name: Save research report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-research-report
+          path: research-output/
+          retention-days: 14
+          if-no-files-found: warn
