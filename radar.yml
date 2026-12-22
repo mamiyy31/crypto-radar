@@ -1,0 +1,271 @@
+name: Crypto Radar
+on:
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'pair = eslestir, test = veri ve Telegram testi, scan = tara'
+        required: true
+        type: choice
+        default: pair
+        options: [pair, test, scan]
+permissions:
+  contents: read
+concurrency:
+  group: crypto-radar
+  cancel-in-progress: false
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RADAR_DB: radar.sqlite3
+      CEX_MAX_PAIRS: '45'
+    steps:
+      - name: Restore signal history
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: radar.sqlite3
+          key: radar-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            radar-state-v1-
+      - name: Prepare radar
+        shell: bash
+        run: |
+          cat > radar.py <<'PY_RADAR'
+          """Read-only crypto pre-signal research scanner; Python 3.11+, no dependencies."""
+          import argparse, concurrent.futures, datetime as dt, json, logging, os, sqlite3, statistics, time
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode
+
+          BINANCE = "https://data-api.binance.vision/api/v3"
+          GECKO = "https://api.geckoterminal.com/api/v2"
+          DEX = "https://api.dexscreener.com/latest/dex/pairs"
+          NETWORKS = [("base","base"), ("solana","solana"), ("eth","ethereum"), ("bsc","bsc"), ("arbitrum","arbitrum")]
+          EXCLUDE = set("BTC ETH BNB SOL XRP DOGE ADA TRX USDC USDT DAI FDUSD TUSD USDP USDE EUR EURC XUSD WBTC WETH WSTETH PAXG XAUT".split())
+
+          def fetch(url, params=None, data=None):
+              if params: url += "?" + urlencode(params)
+              req = Request(url, data=urlencode(data).encode() if data is not None else None,
+                            headers={"User-Agent":"CryptoRadar/1.0", "Accept":"application/json"})
+              with urlopen(req, timeout=12) as res:
+                  return json.load(res)
+
+          def fmt(x): return f"{x:.9g}"
+          def utc(t=None): return dt.datetime.fromtimestamp(t or time.time(),dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+          def pct(a,b): return (b/a-1)*100 if a else 0
+          def parse_cex(row):
+              # timestamp in seconds, open, close, high, quote volume, signed aggressive quote flow
+              return (int(row[0])//1000,float(row[1]),float(row[4]),float(row[2]),float(row[7]),2*float(row[10])-float(row[7]))
+          def parse_dex(row):
+              return (int(row[0]),float(row[1]),float(row[4]),float(row[2]),float(row[5]),None)
+
+          def signal(rows,n,now=None):
+              """Last CLOSED consecutive minute bars vs median of preceding disjoint windows."""
+              now = now or time.time()
+              rows = sorted((r for r in rows if r[0]+60<=now),key=lambda r:r[0])
+              if len(rows)<n*7 or now-(rows[-1][0]+60)>180: return None
+              rows=rows[-n*13:]
+              if any(b[0]-a[0]!=60 for a,b in zip(rows, rows[1:])): return None
+              cur=rows[-n:]; past=rows[:-n]
+              totals=[sum(r[4] for r in past[i-n:i]) for i in range(len(past),n-1,-n)]
+              med=statistics.median(totals)
+              if med<=0: return None
+              vol=sum(r[4] for r in cur); price=cur[-1][2]
+              flow=None if any(r[5] is None for r in cur) else sum(r[5] for r in cur)
+              return {"n":n,"ratio":vol/med,"volume":vol,"median":med,"windows":len(totals),
+                      "change":pct(cur[0][1],price),"price":price,"flow":flow,"time":cur[-1][0]+60,
+                      "peak":max(r[3] for r in cur)}
+
+          def good(s, min_vol=10000, require_flow=True):
+              return bool(s and s["ratio"]>=3 and abs(s["change"])<=3 and s["volume"]>=min_vol and
+                          (not require_flow or (s["flow"] is not None and s["flow"]>=.15*s["volume"])))
+
+          class Store:
+              def __init__(self,path):
+                  self.db=sqlite3.connect(path)
+                  self.db.execute("CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, time INTEGER, price REAL, peak REAL, last REAL)")
+                  self.db.commit()
+              def seen(self,key):
+                  return self.db.execute("SELECT time,price,peak,last FROM alerts WHERE key=?",(key,)).fetchone()
+              def record(self,key,t,p):
+                  self.db.execute("INSERT OR IGNORE INTO alerts VALUES (?,?,?,?,?)",(key,t,p,p,p));self.db.commit()
+              def track(self,key,rows):
+                  old=self.seen(key)
+                  if not old:return
+                  # never include candles starting before first alert
+                  after=[r for r in rows if r[0]>=old[0] and r[0]+60<=time.time()]
+                  if after:
+                      peak=max(old[2],*(r[3] for r in after))
+                      self.db.execute("UPDATE alerts SET peak=?,last=? WHERE key=?",(peak,after[-1][2],key));self.db.commit()
+              def keys(self,prefix):
+                  return [r[0] for r in self.db.execute("SELECT key FROM alerts WHERE key LIKE ? ORDER BY time DESC LIMIT 20",(prefix+"%",))]
+              def report(self):
+                  return "\n".join(f"{k}: başlangıç {fmt(p)} • son {pct(p,last):+.2f}% • gözlenen zirve {pct(p,peak):+.2f}%" for k,t,p,peak,last in self.db.execute("SELECT * FROM alerts ORDER BY time DESC LIMIT 20"))
+
+          def telegram(msg,dry=False,chat_override=None):
+              if dry: print(msg,flush=True);return
+              token=os.environ["TELEGRAM_BOT_TOKEN"]; chat=chat_override or os.environ["TELEGRAM_CHAT_ID"]
+              try:
+                  r=fetch("https://api.telegram.org/bot"+token+"/sendMessage",data={"chat_id":chat,"text":msg,"disable_web_page_preview":"true"})
+                  if not r.get("ok"):raise RuntimeError("Telegram rejected message")
+              except Exception:
+                  raise RuntimeError("Telegram gönderimi başarısız; token ve ağ ayarlarını kontrol et.") from None
+
+          def cex_scan(store):
+              tickers=fetch(BINANCE+"/ticker/24hr")
+              picks=[]
+              for t in tickers:
+                  sym=t["symbol"]; base=sym[:-4]
+                  if not sym.endswith("USDT") or base in EXCLUDE or base.endswith(("UP","DOWN","BULL","BEAR")):continue
+                  v=float(t["quoteVolume"]); ch=float(t["priceChangePercent"])
+                  # Moderate turnover proxy; not a verified market-cap classification.
+                  if 500000<=v<=30000000 and abs(ch)<20 and float(t["lowPrice"])>0 and pct(float(t["lowPrice"]),float(t["highPrice"]))<20:
+                      picks.append(t)
+              picks.sort(key=lambda t:float(t["quoteVolume"]),reverse=True)
+              picks=picks[:int(os.getenv("CEX_MAX_PAIRS","60"))]
+              tracked={k.removeprefix("CEX:") for k in store.keys("CEX:")}
+              selected={t["symbol"] for t in picks}
+              picks += [t for t in tickers if t["symbol"] in tracked-selected]
+              def get(t):
+                  sym=t["symbol"]
+                  rows=[parse_cex(r) for r in fetch(BINANCE+"/klines",{"symbol":sym,"interval":"1m","limit":781})]
+                  return t,rows
+              results=[]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                  for f in concurrent.futures.as_completed([pool.submit(get,t) for t in picks]):
+                      try:t,rows=f.result()
+                      except Exception as e:logging.warning("CEX mum verisi eksik (%s)",type(e).__name__);continue
+                      key="CEX:"+t["symbol"];store.track(key,rows)
+                      if store.seen(key):continue
+                      signals=[s for n in (5,15,60) if good(s:=signal(rows,n))]
+                      if not signals:continue
+                      s=max(signals,key=lambda i:i["ratio"])
+                      h1=signal(rows,60)
+                      results.append((s["ratio"],key,s,
+                          f"🟡 CEX ÖN SİNYAL • {t['symbol']}\n"
+                          f"Fiyat: {fmt(s['price'])} USDT • 1s {h1['change']:+.2f}% • 24s {float(t['priceChangePercent']):+.2f}%\n" if h1 else
+                          f"🟡 CEX ÖN SİNYAL • {t['symbol']}\nFiyat: {fmt(s['price'])} USDT • 24s {float(t['priceChangePercent']):+.2f}%\n"))
+                      score,key,s,head=results[-1]
+                      results[-1]=(score,key,s,head+f"{s['n']}dk: hacim ${s['volume']:,.0f}, {s['ratio']:.1f}x (önceki {s['windows']} eşit pencere medyanı ${s['median']:,.0f}); fiyat {s['change']:+.2f}%; agresif net alım ${s['flow']:,.0f}\n24s hacim ${float(t['quoteVolume']):,.0f}\nMum kapanışı: {utc(s['time'])}\nBalina, OI/funding, piyasa değeri, katalizör ve ikinci kaynak teyidi eksik; doğrulanmış erken aday değil.\nhttps://www.binance.com/en/trade/{t['symbol'][:-4]}_USDT")
+              return results
+
+          def dex_scan(store,cycle):
+              # Rotate networks to respect public API ~10 requests/min; not full-chain coverage.
+              net,chain=NETWORKS[cycle%len(NETWORKS)]
+              endpoint="new_pools" if (cycle//len(NETWORKS))%2 else "pools"
+              pools=fetch(f"{GECKO}/networks/{net}/{endpoint}").get("data",[])
+              results=[]
+              eligible=[]
+              for item in pools:
+                  a=item["attributes"]
+                  try:
+                      liquid=float(a["reserve_in_usd"]);chg=float(a["price_change_percentage"]["h24"])
+                      if liquid<100000 or abs(chg)>=20:continue
+                      if a["name"].split(" / ")[0].upper() in EXCLUDE:continue
+                      eligible.append(item)
+                  except (KeyError,TypeError,ValueError):continue
+              eligible.sort(key=lambda item:float(item["attributes"].get("volume_usd",{}).get("h1") or 0),reverse=True)
+              tracked={k.split(":",2)[2] for k in store.keys(f"DEX:{chain}:")}
+              existing={i["attributes"]["address"] for i in eligible[:3]}
+              # At most two tracked pools per rotation; avoid exceeding public rate limits.
+              missing=sorted(tracked-existing)
+              offset=(cycle//len(NETWORKS)*2)%len(missing) if missing else 0
+              chosen=eligible[:3]+[{"attributes":{"address":addr}} for addr in missing[offset:offset+2]]
+              for item in chosen:
+                  a=item["attributes"]; addr=a["address"];key=f"DEX:{chain}:{addr}"
+                  try:
+                      raw=fetch(f"{GECKO}/networks/{net}/pools/{addr}/ohlcv/minute",{"aggregate":1,"limit":781,"currency":"usd"})
+                      rows=[parse_dex(r) for r in raw["data"]["attributes"]["ohlcv_list"]]
+                      rows.sort();store.track(key,rows)
+                      if store.seen(key):continue
+                      signals=[s for n in (5,15,60) if good(s:=signal(rows,n),5000,False)]
+                      if not signals:continue
+                      s=max(signals,key=lambda i:i["ratio"])
+                      other=fetch(f"{DEX}/{chain}/{addr}").get("pairs") or []
+                      if not other:continue
+                      pair=other[0]; liq=float(pair.get("liquidity",{}).get("usd") or 0)
+                      if (pair.get("pairAddress","") if chain=="solana" else pair.get("pairAddress","").lower())!=(addr if chain=="solana" else addr.lower()) or liq<100000:continue
+                      price=float(pair.get("priceUsd") or 0)
+                      if not price or abs(pct(s["price"],price))>5:continue
+                      changes=pair.get("priceChange") or {}
+                      if "h24" not in changes or abs(float(changes["h24"]))>=20:continue
+                      tx=(pair.get("txns") or {}).get("h1") or {}; buys=tx.get("buys");sells=tx.get("sells")
+                      if buys is None or sells is None or buys<=sells:continue
+                      results.append((s["ratio"],key,s,
+                          f"🟠 DEX GÖZLEMİ • {pair['baseToken']['symbol']} / {pair['quoteToken']['symbol']} • {chain}\n"
+                          f"Token: {pair['baseToken']['address']}\nHavuz: {addr}\nFiyat ${fmt(s['price'])} • 1s {changes.get('h1','N/A')}% • 24s {float(changes['h24']):+.2f}%\n"
+                          f"{s['n']}dk hacim ${s['volume']:,.0f} • {s['ratio']:.1f}x (önceki {s['windows']} pencere medyanı) • fiyat {s['change']:+.2f}%\nLikidite ${liq:,.0f} • 1s takas adedi {buys} alış/{sells} satış\nMum kapanışı {utc(s['time'])}\nNet alım miktarı, geçmiş 24s zirve, balina adresleri, mint/freeze, honeypot, sahiplik ve kilit teyidi eksik. Yüksek risk; DOĞRULANMIŞ ADAY DEĞİL. OI/funding N/A.\nhttps://dexscreener.com/{chain}/{addr}\nhttps://www.geckoterminal.com/{net}/pools/{addr}"))
+                  except Exception as e: logging.warning("DEX kontrolü eksik (%s)",type(e).__name__)
+              return results
+
+          def main():
+              p=argparse.ArgumentParser();p.add_argument("--dry-run",action="store_true");p.add_argument("--once",action="store_true");p.add_argument("--report",action="store_true");p.add_argument("--chat-id",action="store_true");p.add_argument("--test-message",action="store_true");p.add_argument("--pair",action="store_true");p.add_argument("--health",action="store_true");args=p.parse_args()
+              logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
+              if args.pair:
+                  token=os.environ["TELEGRAM_BOT_TOKEN"]
+                  try:
+                      response=fetch("https://api.telegram.org/bot"+token+"/getUpdates")
+                      if not response.get("ok"): raise RuntimeError()
+                      ids={str(u["message"]["chat"]["id"]) for u in response.get("result",[]) if u.get("message",{}).get("chat",{}).get("type")=="private" and u.get("message",{}).get("text","").startswith("/start")}
+                      if len(ids)!=1: raise SystemExit("Botun özel sohbetine /start gönder. Birden fazla sohbet bulunursa eşleştirme iptal edilir.")
+                      chat=ids.pop()
+                      telegram("✅ Radar eşleştirme testi. GitHub Actions gizli değişkeni TELEGRAM_CHAT_ID için özel sohbet numaran: "+chat,args.dry_run,chat)
+                  except SystemExit:raise
+                  except Exception:raise SystemExit("Eşleştirme başarısız. Telegram erişimini ve gizli tokeni kontrol et.") from None
+                  print("Eşleştirme mesajı gönderildi; özel sohbet numarası loga yazılmadı.")
+                  return
+              if args.chat_id:
+                  token=os.environ["TELEGRAM_BOT_TOKEN"]
+                  try: data=fetch("https://api.telegram.org/bot"+token+"/getUpdates")
+                  except Exception:raise SystemExit("Telegram erişimi başarısız.") from None
+                  for update in data.get("result",[]):
+                      chat=update.get("message",{}).get("chat",{})
+                      if chat.get("type")=="private": print(chat["id"])
+                  return
+              if args.test_message:telegram("✅ Radar bağlantı testi — işlem yapılmadı.",args.dry_run);return
+              store=Store(os.getenv("RADAR_DB","radar.sqlite3"))
+              if args.report:print(store.report() or "Henüz kayıtlı sinyal yok.");return
+              if not args.dry_run and not all(os.getenv(k) for k in ("TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID")):raise SystemExit("Telegram ortam değişkenleri gerekli.")
+              cycle=int(time.time()//300)*2
+              while True:
+                  start=time.monotonic(); observations=[]; status=[]
+                  for name,scan in [("CEX",lambda:cex_scan(store)),("DEX "+NETWORKS[cycle%len(NETWORKS)][0],lambda:dex_scan(store,cycle)),("DEX "+NETWORKS[(cycle+1)%len(NETWORKS)][0],lambda:dex_scan(store,cycle+1))]:
+                      try:
+                          observations.extend(scan());status.append(name+": tarama tamamlandı (alt istekler eksik olabilir)")
+                      except Exception as e:
+                          status.append(name+": kaynak erişimi başarısız");logging.warning("%s kaynak erişimi başarısız (%s); sinyal üretilmedi",name,type(e).__name__)
+                  for _,key,s,msg in ([] if args.health else sorted(observations,key=lambda x:x[0],reverse=True)[:3]):
+                      try:
+                          telegram(msg,args.dry_run)
+                          if not args.dry_run:store.record(key,int(time.time()),s["price"])
+                      except Exception:logging.warning("Bildirim gönderilemedi; kayıt yapılmadı.")
+                  logging.info("Tur tamamlandı; %s ön gözlem. Bu liste doğrulanmış aday değildir.",len(observations))
+                  if args.health:telegram("Radar test turu\n"+"\n".join(status)+f"\nÖn gözlem sayısı: {len(observations)}. Kesin sinyal değildir.",args.dry_run)
+                  if args.once:return
+                  cycle+=1;time.sleep(max(10,60-(time.monotonic()-start)))
+
+          if __name__=="__main__": main()
+          PY_RADAR
+          python3 -m py_compile radar.py
+      - name: Run radar
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RADAR_MODE: ${{ inputs.mode || 'scan' }}
+        shell: bash
+        run: |
+          case "$RADAR_MODE" in
+            pair) python3 radar.py --pair ;;
+            test) python3 radar.py --once --health ;;
+            scan) python3 radar.py --once ;;
+            *) exit 1 ;;
+          esac
+      - name: Save signal history
+        if: ${{ always() && hashFiles('radar.sqlite3') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: radar.sqlite3
+          key: radar-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
