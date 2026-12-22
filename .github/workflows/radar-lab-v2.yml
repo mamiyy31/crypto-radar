@@ -1,0 +1,275 @@
+name: Radar Lab V2
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: 'pilot 20 çift 12 ay | wide 200 çift 24 ay | long 200 çift 36 ay'
+        type: choice
+        required: true
+        default: pilot
+        options: [pilot, wide, long]
+permissions:
+  contents: read
+concurrency:
+  group: lab-v2
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Install research dependencies
+        run: |
+          python3 -m venv lab
+          lab/bin/python -m pip install --only-binary=:all: numpy==2.2.6 pandas==2.2.3 scikit-learn==1.6.1
+      - name: Prepare code
+        run: |
+          cat > lab2.py <<'PYTHON'
+          """Radar Lab V2. Offline research only. All timestamps UTC."""
+          import io,os,time,zipfile,threading,urllib.request as http,urllib.parse as url,urllib.error as err
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.pipeline import make_pipeline
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.impute import SimpleImputer
+          from sklearn.metrics import average_precision_score
+
+          GROUP="""DASH PEPE XLM HOME SKYAI TIA ORCA PARTI POL TRB CFG MET EUL WOO ARB OP APT SUI FIL NOICE
+          ATOM NEAR LINK UNI LDO AAVE CRV SNX HYPE ENA INJ RUNE STX AVAX DOT LTC BCH ETC ZEC XMR
+          ICP FET RENDER TAO WLD SEI JUP JTO PYTH PENDLE ONDO WIF BONK SHIB FLOKI DOGE ADA XRP SOL BNB
+          GALA SAND MANA AXL AXS CHZ IMX GMT APE ALGO VET HBAR QNT KAS IOTA THETA EGLD EOS NEO XTZ
+          CAKE COMP MKR YFI SUSHI 1INCH DYDX GRT ZRX BAT MASK LRC ENS LPT ANKR SKL KAVA CELO MINA ROSE
+          FLOW AR ASTR KSM ZIL ZEN CFX LUNA LUNC BLUR JST GMX RDNT STRK ZK ZRO ALT MANTA DYM ETHFI
+          PIXEL PORTAL RONIN NOT TON DOGS HMSTR CATI NEIRO TURBO BOME MEME PEOPLE PNUT ACT TRUMP PENGU ME MELANIA BIO
+          VIRTUAL AI AGIX OCEAN RNDR GNO AKT AIXBT KAITO GRASS MOVE BERA IP KAIA SAGA REZ IO LISTA OMNI AEVO
+          ZETA NTRN MAV MTL RSR STORJ SXP BAND ICX QTUM ONE WAXP COTI OGN OXT HOT DENT IOST RVN DGB
+          TWT BTT FTM MATIC WAVES OMG FTT LINA ALPHA REEF FIDA RAY API3 ACH UMA HIGH AUDIO GLM GAS 
+          ARK NKN STG ID EDU CYBER MAGIC YGG BICO POLYX AGLD C98 ILV SSV BEL DUSK DODO BAKE CKB CHR"""
+          SYMS=list(dict.fromkeys(x+"USDT" for x in GROUP.split()))
+          SIZE=os.getenv("SIZE","pilot")
+          N,M,CAP={"pilot":(20,12,120),"wide":(200,24,500),"long":(200,36,600)}[SIZE]
+          ROOT="https://data.binance.vision/data/"
+          OUT=Path("lab-v2-results")
+          OUT.mkdir(exist_ok=True)
+          end=pd.Timestamp.now(tz="UTC").tz_localize(None).normalize().replace(day=1)
+          months=pd.date_range(end-pd.DateOffset(months=M),periods=M,freq="MS")
+          log=[]
+          lock=threading.Lock()
+          FEATURES="r5 r15 r60 sameHour flow1 flow4 flowPrev ch1 ch4 ch24 ch72 risk vol24 downCVD funding".split()
+          def stamp(x):
+              return pd.to_datetime(x,unit="us" if x.iloc[0]>1e14 else "ms")
+          def download(path):
+              for attempt in range(2):
+                  try:
+                      with http.urlopen(ROOT+path,timeout=15) as f: raw=f.read(8000001)
+                      if len(raw)>8000000:raise ValueError("size")
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          if len(z.infolist())!=1 or z.infolist()[0].file_size>12000000:raise ValueError("zip")
+                          return io.BytesIO(z.read(z.namelist()[0]))
+                  except err.HTTPError as e:
+                      if e.code in (403,404,451) or attempt:raise
+                      time.sleep(3 if e.code==429 else 1)
+                  except (OSError,zipfile.BadZipFile):
+                      if attempt:raise
+                      time.sleep(1)
+          def read(path,kind):
+              try:
+                  buf=download(path)
+                  if kind=="spot":
+                      x=pd.read_csv(buf,header=None,usecols=[0,1,2,3,4,7,10])
+                      x.columns=["t","o","h","l","c","q","b"]
+                      x=x.apply(pd.to_numeric,errors="coerce").dropna()
+                      x.index=stamp(x.pop("t"))
+                      x=x[(x.l>0)&(x.h>=x[["o","c"]].max(axis=1))&(x.l<=x[["o","c"]].min(axis=1))&(x.b>=0)&(x.b<=x.q+.01)&(x.index.minute%5==0)]
+                  elif kind=="fund":
+                      x=pd.read_csv(buf)
+                      x.index=stamp(x.calc_time)
+                      x=x[["last_funding_rate"]].astype(float)
+                  else:
+                      x=pd.read_csv(buf)
+                      x.index=pd.to_datetime(x.create_time,utc=True).dt.tz_localize(None)
+                      x=x[["sum_open_interest","sum_toptrader_long_short_ratio","count_long_short_ratio"]].astype(float)
+                  if not len(x):raise ValueError("empty")
+                  log.append((path,"ok",len(x)))
+                  return x
+              except Exception as e:
+                  log.append((path,str(getattr(e,"code",type(e).__name__)),0))
+                  return None
+          def make(x,fund):
+              # Index = bar open. Evaluate only at whole hours, after 12th completed 5m bar.
+              x=x.sort_index()
+              x=x[~x.index.duplicated()].asfreq("5min")
+              x["delta"]=2*x.b-x.q
+              pos=np.flatnonzero(x.index.minute==55)
+              a=pd.DataFrame(index=x.index[pos]+pd.Timedelta(minutes=5))
+              def pick(s):return s.iloc[pos].to_numpy()
+              def change(n):return 100*(x.c/x.c.shift(n)-1)
+              for n in (1,3,12):
+                  v=x.q.rolling(n).sum()
+                  # Previous 12 disjoint windows like the live scanner.
+                  mat=np.array([pick(v.shift(j*n)) for j in range(1,13)])
+                  med=np.median(mat,axis=0)
+                  a["r"+str(n*5)]=pick(v)/np.where(med>0,med,np.nan)
+              q=x.q.rolling(12).sum()
+              med=np.median([pick(q.shift(j*288)) for j in range(1,8)],axis=0)
+              a["sameHour"]=pick(q)/np.where(med>0,med,np.nan)
+              d=x.delta.rolling(12).sum()
+              a["flow1"]=pick(d/q)
+              a["flowPrev"]=pick((d/q).shift(12))
+              a["flow4"]=pick(x.delta.rolling(48).sum()/x.q.rolling(48).sum())
+              for n in (1,4,24,72):a["ch"+str(n)]=pick(change(n*12))
+              a["risk"]=pick(change(1).rolling(288).std())
+              a["vol24"]=np.log1p(pick(x.q.rolling(288).sum()))
+              a["downCVD"]=((a[["ch24","ch72"]].min(axis=1)<=-8)&(a.ch1<0)&(a.ch4<0)&(a.flow1>0)&(a.flowPrev>0)).astype(int)
+              a["fixed"]=(a.r60>=3)&(a.flow1>=.15)&(a.ch1.abs()<=3)&(pick(q)>=10000)
+              a["funding"]=np.nan
+              if fund is not None:
+                  f=fund.sort_index()
+                  a["funding"]=f[~f.index.duplicated()].last_funding_rate.reindex(a.index-pd.Timedelta(minutes=5),method="ffill",tolerance=pd.Timedelta(hours=9)).values
+              ok=(pick(x.q.rolling(2028).count())==2028)&(a.vol24>=np.log1p(500000))&(a.ch24.abs()<20)&(a.ch1.abs()<=3)&(pick(q)>=10000)
+              ok&=pick(x.h.rolling(288).max()/x.l.rolling(288).min())<1.20
+              # Entry 5 minutes after observation. Missing outcomes kept visible.
+              entry=x.o.shift(-2)
+              a["entry"]=pick(entry)
+              for h in (1,4,24,72):
+                  n=12*h
+                  a["ret"+str(h)]=pick(100*(x.c.shift(-n-1)/entry-1)).round(7)
+                  a["peak"+str(h)]=pick(100*(x.h.rolling(n).max().shift(-n-1)/entry-1))
+                  a["dip"+str(h)]=pick(100*(x.l.rolling(n).min().shift(-n-1)/entry-1))
+                  a.loc[a["peak"+str(h)].isna(),"ret"+str(h)]=np.nan
+              return a[ok].replace([np.inf,-np.inf],np.nan)
+          def collect(sym):
+              spots=[];funds=[]
+              for month in months:
+                  m=month.strftime("%Y-%m")
+                  s=read(f"spot/monthly/klines/{sym}/5m/{sym}-5m-{m}.zip","spot")
+                  if s is None:continue
+                  spots.append(s)
+                  f=read(f"futures/um/monthly/fundingRate/{sym}/{sym}-fundingRate-{m}.zip","fund")
+                  if f is not None:funds.append(f)
+              if not spots:return None
+              a=make(pd.concat(spots),pd.concat(funds) if funds else None)
+              a["symbol"]=sym
+              print(sym,len(a),flush=True)
+              return a
+          def folds(a):
+              # Expanding training set. Last 72h + latency purged. No label from test used for thresholds.
+              out=[]
+              for start in months[M//2:]:
+                  train=a[(a.index<start-pd.Timedelta(hours=73))&a.peak24.notna()]
+                  test=a[(a.index>=start)&(a.index<start+pd.DateOffset(months=1))].copy()
+                  if test.empty:continue
+                  test["score"]=np.nan
+                  y=(train.peak24>=20).astype(int)
+                  if y.sum()>=30 and (1-y).sum()>=30:
+                      # Fixed sampling interval for memory, no target-dependent sampling.
+                      sample=train.iloc[::max(1,(len(train)+249999)//250000)]
+                      target=(sample.peak24>=20).astype(int)
+                      if target.nunique()==2:
+                          model=make_pipeline(SimpleImputer(strategy="median",add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=.1,max_iter=300))
+                          X=lambda df:df[FEATURES].clip(-100,100)
+                          model.fit(X(sample),target)
+                          test["score"]=model.decision_function(X(test))
+                  out.append(test)
+              if not out:raise ValueError("Test dönemi boş")
+              return pd.concat(out)
+          def pick_events(a,mode):
+              # Each strategy observes only current rows. Up to 3 per hour, 24h cooldown.
+              b=a.copy()
+              if mode=="ML":
+                  b=b[b.score.notna()]
+                  b=b.sort_values("score",ascending=False).groupby(level=0).head(1)
+              elif mode=="sabit":b=b[b.fixed].sort_values("r60",ascending=False)
+              elif mode=="toparlanma":b=b[b.downCVD==1].sort_values("flow1",ascending=False)
+              else:b=b.assign(random_key=pd.util.hash_pandas_object(b[["symbol"]],index=True).values).sort_values("random_key").groupby(level=0).head(1)
+              b=b.sort_index(kind="stable")
+              chosen=[];last={};counts={}
+              for i,(t,s) in enumerate(zip(b.index,b.symbol)):
+                  if counts.get(t,0)>=3 or (s in last and t-last[s]<pd.Timedelta(hours=24)):continue
+                  chosen.append(i);last[s]=t;counts[t]=counts.get(t,0)+1
+              return b.iloc[chosen].assign(rule=mode)
+          def metrics(group):
+              sym,day=group
+              path=f"futures/um/daily/metrics/{sym}/{sym}-metrics-{day}.zip"
+              return group,read(path,"oi")
+          def enrich(e):
+              # OI diagnostic after selection, never an input. No next-day information.
+              keys=list(zip(e.symbol,e.index.strftime("%Y-%m-%d")))
+              unique=sorted(set(keys))
+              use=np.random.default_rng(42).choice(len(unique),min(CAP,len(unique)),replace=False)
+              with ThreadPoolExecutor(4) as pool:cache=dict(pool.map(metrics,[unique[i] for i in use]))
+              vals=[]
+              for k,t in zip(keys,e.index):
+                  f=cache.get(k)
+                  if f is None:vals.append([np.nan]*4);continue
+                  now=t-pd.Timedelta(minutes=5)
+                  f=f[~f.index.duplicated()].reindex([now,now-pd.Timedelta(hours=1),now-pd.Timedelta(hours=4)])
+                  oi=f.iloc[:,0]
+                  vals.append([100*(oi.iloc[0]/v-1) if v>0 else np.nan for v in oi.iloc[1:]]+list(f.iloc[0,1:]))
+              e[["oi1","oi4","top_position_ratio","global_account_ratio"]]=np.array(vals).reshape(-1,4)
+          def stats(g):
+              b=g.dropna(subset=["peak24"])
+              r=g.ret4.dropna()-.2
+              out=dict(total=len(g),n=len(b),unresolved=len(g)-len(b),hits=int((b.peak24>=20).sum()),hit_pct=100*(b.peak24>=20).mean(),
+                       loss4_pct=100*(r<0).mean(),median_dip24=b.dip24.median() if len(b) else np.nan,negative_funding=int((b.funding<0).sum()),oi4_count=b.oi4.count())
+              for h in (1,4,24,72):
+                  s=g["ret"+str(h)].dropna()
+                  out["n"+str(h)]=len(s)
+                  for cost in (.2,.5):out[f"net{h}_cost{cost}"]=s.mean()-cost
+              return out
+          def send(msg):
+              tok=os.getenv("TELEGRAM_BOT_TOKEN");chat=os.getenv("TELEGRAM_CHAT_ID")
+              if not tok or not chat:return
+              try:
+                  with http.urlopen("https://api.telegram.org/bot"+tok+"/sendMessage",url.urlencode(dict(chat_id=chat,text=msg[:3900])).encode(),timeout=15) as r:r.read()
+              except Exception:print("Telegram gönderilemedi. Actions raporunu aç.")
+          def main():
+              with ThreadPoolExecutor(4) as pool:parts=[p for p in pool.map(collect,SYMS[:N]) if p is not None and len(p)]
+              if not parts:raise SystemExit("Veri alınamadı. coverage.csv dosyasını kontrol et.")
+              a=folds(pd.concat(parts).sort_index(kind="stable"))
+              modes=["kontrol","sabit","toparlanma","ML"]
+              e=pd.concat([pick_events(a,m) for m in modes])
+              enrich(e)
+              e.to_csv(OUT/"events.csv.gz",index_label="utc")
+              monthly=[]
+              report=[f"Radar Lab V2 • {SIZE} • {len(parts)}/{N} çift • {M} ay hedef",
+                  f"Aylık ileri test {months[M//2]:%Y-%m} – {months[-1]:%Y-%m} UTC",
+                  "24 saatte %20 zirve / sonucu bilinen alarm. 4s ortalama değişimden %0,2 maliyet düşüldü."]
+              for m in modes:
+                  g=e[e.rule==m]
+                  st=stats(g)
+                  if st["n"]:
+                      report.append(f"{m}  {st['hits']}/{st['n']} (%{st['hit_pct']:.2f}) • 4s %{st['net4_cost0.2']:+.2f} • eksik {st['unresolved']}")
+                  else:report.append(m+" için yeterli sonuç yok")
+                  for month,b in g.groupby(g.index.strftime("%Y-%m")):
+                      monthly.append(dict(month=month,rule=m,**stats(b)))
+              pd.DataFrame(monthly).to_csv(OUT/"monthly.csv",index=False)
+              report+= [f"Alarm satırları {len(e)} • funding {e.funding.count()} • 4s OI {e.oi4.count()}",
+                  "ML her saat en yüksek skoru, kontrol rastgele bir çifti seçer. Aynı çiftte 24s bekleme var. Sinyal sayıları farklı olabilir.",
+                  "Sabit liste ve tek borsa. OI yalnız örneklemde. Zirve gerçekleşmiş kâr anlamına gelmez. Canlı radar değişmedi."]
+              msg="\n".join(report).replace("nan","N/A")
+              (OUT/"report.txt").write_text(msg)
+              print(msg);send(msg)
+          if __name__=="__main__":
+              try:main()
+              finally:pd.DataFrame(log,columns=["path","status","rows"]).to_csv(OUT/"coverage.csv",index=False)
+          PYTHON
+          lab/bin/python -m py_compile lab2.py
+      - name: Run historical test
+        env:
+          SIZE: ${{ inputs.size }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: lab/bin/python -u lab2.py
+      - name: Save results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: radar-lab-v2-results
+          path: lab-v2-results/
+          retention-days: 14
