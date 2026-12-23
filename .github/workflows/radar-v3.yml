@@ -1,0 +1,779 @@
+name: Yigit Radar V3
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'shadow = sessiz tarama | test = Telegram testi | scan = bildirim | pilot/long = tarihsel lab'
+        type: choice
+        required: true
+        default: shadow
+        options: [shadow, test, scan, pilot, long]
+  schedule:
+    - cron: '2-57/5 * * * *'
+permissions:
+  contents: read
+jobs:
+  spot:
+    if: (github.event_name == 'workflow_dispatch' && inputs.mode != 'pilot' && inputs.mode != 'long') || (github.event_name == 'schedule' && (vars.RADAR_V3_MODE == 'shadow' || vars.RADAR_V3_MODE == 'scan'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    concurrency:
+      group: yigit-v3
+      cancel-in-progress: false
+    env:
+      MODE: ${{ inputs.mode || vars.RADAR_V3_MODE || 'shadow' }}
+    steps:
+      - name: Prepare and validate
+        run: |
+          cat > radar.py <<'RADAR_END'
+          """Yiğit Radar 3. No exchange credentials, private endpoints or orders."""
+          import csv,datetime as dt,json,math,os,re,sqlite3,time,statistics as st,threading
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          from urllib.error import HTTPError
+          from collections import Counter,defaultdict
+          from pathlib import Path
+
+          B='https://data-api.binance.vision/api/v3/'
+          G='https://api.gateio.ws/api/v4/spot/'
+          F='https://fapi.binance.com/futures/data/'
+          GT='https://api.geckoterminal.com/api/v2/networks/'
+          DS='https://api.dexscreener.com/latest/dex/pairs/'
+          WATCH='PNUT SI HOME SKYAI NOICE DIA BTW CHZ BCH ONDO TIA ORCA PARTI POL TRB CFG MET EUL WOO BTC'.split()
+          EX=set('ETH SOL BNB XRP TRX USDC FDUSD USDE TUSD DAI USDS USD1 USDP WBTC WETH PAXG XAUT EUR EURC TRY BRL EURI XUSD U USDD RLUSD USDF'.split())
+          STOCK=set('TQQQB QQQB CRCLB SOXLB SPYB NVDAB TSLAB AAPLB METAB MSFTB GOOGB AMZNB MSTRB COINB PLTRB ANTB'.split())
+          lock=threading.Lock()
+          next_req=defaultdict(float)
+          blocked=set()
+          errors=Counter()
+          def now():return int(time.time())
+          def tsi(t):return dt.datetime.fromtimestamp(t,dt.timezone(dt.timedelta(hours=3))).strftime('%d.%m %H:%M:%S')
+          def pct(p,q):return 100*(p/q-1)
+          def get(url,**params):
+              host=urlsplit(url).hostname
+              for attempt in range(2):
+                  with lock:
+                      if host in blocked:raise RuntimeError('blocked')
+                      start=max(time.monotonic(),next_req[host])
+                      next_req[host]=start+(.12 if host in ('api.gateio.ws','data-api.binance.vision') else .24)
+                  time.sleep(max(0,start-time.monotonic()))
+                  try:
+                      req=Request(url+'?'+urlencode(params),headers={'User-Agent':'YigitRadar/3','Accept':'application/json'})
+                      with urlopen(req,timeout=7) as f:data=json.loads(f.read(12000000))
+                      if isinstance(data,dict) and ('label' in data or int(data.get('code',0))<0):raise ValueError('api')
+                      return data
+                  except Exception as e:
+                      code=getattr(e,'code',type(e).__name__)
+                      with lock:
+                          errors[f'{host}/{code}']+=1
+                          if code in (403,418,429,451):blocked.add(host)
+                      if attempt or host in blocked or code==400:raise
+                      time.sleep(.6)
+          def notify(msg):
+              token=os.environ['TELEGRAM_BOT_TOKEN']
+              chat=os.environ['TELEGRAM_CHAT_ID']
+              if not token or not chat:raise ValueError('Telegram secrets missing')
+              try:
+                  req=Request('https://api.telegram.org/bot'+token+'/sendMessage',
+                      data=urlencode(dict(chat_id=chat,text=msg[:4000],disable_web_page_preview='true')).encode())
+                  with urlopen(req,timeout=12) as f:r=json.load(f)
+                  if r['ok']:return int(r['result']['date'])
+              except Exception:pass
+              raise RuntimeError('Telegram teslimi doğrulanamadı') from None
+
+          def symbol_ok(s):
+              return bool(re.fullmatch('[A-Z0-9]{1,18}',s)) and s not in EX|STOCK and not re.search(r'(3L|3S|5L|5S|BULL|BEAR)$',s)
+          def universe(src):
+              if src=='B':
+                  info={x['symbol'] for x in get(B+'exchangeInfo')['symbols'] if x['status']=='TRADING'
+                      and x.get('isSpotTradingAllowed') and x['quoteAsset']=='USDT' and not x.get('isTokenizedStock',False)}
+                  return {x['symbol'][:-4]:(float(x['quoteVolume']),float(x['priceChangePercent']),int(x['closeTime'])//1000)
+                      for x in get(B+'ticker/24hr') if x['symbol'] in info and x['symbol'].endswith('USDT')}
+              info={x['id'] for x in get(G+'currency_pairs') if x['trade_status']=='tradable' and not int(x.get('delisting_time') or 0) and x.get('type','normal') not in ('premarket','stock')}
+              return {x['currency_pair'][:-5]:(float(x['quote_volume'] or 0),float(x['change_percentage'] or 0),None)
+                  for x in get(G+'tickers') if x['currency_pair'] in info and x['currency_pair'].endswith('_USDT')}
+          # tuple: open second, open, high, low, close, quote volume, spot taker delta
+          def parse(src,r):
+              if src=='B':
+                  q=float(r[7]); a=(int(r[0])//1000,*map(float,r[1:5]),q,2*float(r[10])-q)
+              else:a=(int(r[0]),*map(float,[r[5],r[3],r[4],r[2],r[1]]),None)
+              t,o,h,l,c,q,d=a
+              if not all(math.isfinite(v) for v in a[:-1]) or not (0<l<=min(o,c)<=max(o,c)<=h and q>=0 and (d is None or abs(d)<=q+.01)):raise ValueError('bad OHLC')
+              return a
+          def bars(src,s,end,n=1000,step=300):
+              interval=str(step//60)+'m'
+              if src=='B':raw=get(B+'klines',symbol=s+'USDT',interval=interval,limit=n,endTime=end*1000-1)
+              else:raw=get(G+'candlesticks',currency_pair=s+'_USDT',interval=interval,**{'from':end-n*step,'to':end-1})
+              a=sorted(parse(src,r) for r in raw if src=='B' or len(r)<8 or str(r[7]).lower()=='true')
+              a=[r for r in a if end-n*step<=r[0]<end]
+              if not a or a[-1][0]+step!=end or any(y[0]-x[0]!=step for x,y in zip(a,a[1:])):raise ValueError('gap')
+              return a
+          def vol(a):return sum(x[5] for x in a)
+          def flow(a):return None if any(x[6] is None for x in a) else sum(x[6] for x in a)
+          def change(a):return pct(a[-1][4],a[0][1])
+          def stats(a,n):
+              m=min((len(a)-n)//n,2016//n)
+              med=st.median(vol(a[-(j+1)*n:-j*n]) for j in range(1,m+1))
+              v=vol(a[-n:])
+              return (v/med if med>0 else 0,v,med,m,change(a[-n:]),flow(a[-n:]))
+          def measure(a):
+              if len(a)<289:raise ValueError('short')
+              r={'price':a[-1][4],'end':a[-1][0]+300,'v24':vol(a[-288:]),'p24':change(a[-288:]),
+                 'p72':change(a[-864:]) if len(a)>=864 else None,'p4':change(a[-48:]),
+                 'd1':flow(a[-12:]),'prev1':flow(a[-24:-12]),'d4':flow(a[-48:]),'prev4':flow(a[-96:-48]),
+                 'prev5':flow(a[-2:-1]),'prev15':flow(a[-6:-3]),'prev24':vol(a[-576:-288]) if len(a)>=576 else None}
+              for n in (1,3,12):
+                  r['w'+str(n*5)]=stats(a,n)
+                  if len(a)>=2016+n:
+                      med=st.median(vol(a[-j*288-n:-j*288]) for j in range(1,8))
+                      r['same'+str(n*5)]=vol(a[-n:])/med if med else None
+              if len(a)>=2304:r['avg7']=vol(a[-2304:-288])/7
+              low=a[-288][1];peak=0
+              for row in a[-288:]:
+                  peak=max(peak,pct(row[2],low))
+                  low=min(low,row[3])
+              r['pump']=peak
+              r['jump']=max(pct(row[2],row[1]) for row in a[-12:])
+              return r
+          def classify(r):
+              w,f,h=r['w5'],r['w15'],r['w60']
+              if r['p24']>=20-1e-8 or r['pump']>=20-1e-8 or r['jump']>=8 or h[4]>=10:return 'late'
+              if r['v24']<500000:return 'thin'
+              if min(r['p24'],r['p72'] or 0)<=-8 and h[4]<0 and r['p4']<0 and all((r[k] or 0)>0 for k in ('d1','prev1')):return 'recovery_check'
+              if abs(f[4])>3:return 'moved'
+              if not (w[0]>=2 and w[1]>=10000 or f[0]>=3 and f[1]>=10000):
+                  if r['d1'] and r['d1']>0 and r['prev1']>0 and r['d4']>0 and abs(h[4])<1.5:return 'quiet'
+                  return 'normal'
+              if w[5] is None:return 'need_trades'
+              if not (w[0]>=2 and w[1]>=10000 and w[5]>0 or f[0]>=3 and f[1]>=10000 and f[5]>0):return 'no_buy'
+              return 'check'
+          def scan(job):
+              src,s,end=job
+              try:
+                  a=bars(src,s,end,999)
+                  r=measure(a)
+                  if abs(r['w15'][4])<=3 and (r['w5'][0]>=1.6 or r['w15'][0]>=2.4) and max(r['w15'][1],r['w5'][1])>=10000 and r['pump']<20:
+                      for n in (999,306):
+                          try:
+                              old=bars(src,s,a[0][0],n)
+                              a=old+a
+                              if len(old)<n:break
+                          except Exception:break
+                      r=measure(a)
+                  return dict(r,src=src,s=s,status=classify(r),received=now())
+              except Exception as e:return dict(src=src,s=s,status='missing_'+type(e).__name__)
+
+          def gateflow(r):
+              # Public Gate trades, require full coverage back through preceding 15m.
+              end=r['end'];seen={};oldest=end
+              for page in range(1,6):
+                  trades=get(G+'trades',currency_pair=r['s']+'_USDT',limit=1000,page=page,
+                             **{'from':end-1800,'to':end-1})
+                  for t in trades:
+                      sec=int(float(t['create_time']))
+                      if end-1800<=sec<end and t['side'] in ('buy','sell'):
+                          seen[t['id']]=(sec,float(t['amount'])*float(t['price']),1 if t['side']=='buy' else -1)
+                  if len(trades)<1000:break
+              else:return False
+              def window(i,j):
+                  vals=[(q,d) for sec,q,d in seen.values() if end-i*60<=sec<end-j*60]
+                  return sum(q for q,d in vals),sum(q*d for q,d in vals)
+              for n in (5,15):
+                  v,d=window(n,0);w=r['w'+str(n)]
+                  if not v or abs(v/w[1]-1)>.02:return False
+                  r['w'+str(n)]=w[:-1]+(d,)
+                  r['prev'+str(n)]=window(2*n,n)[1]
+              return True
+
+          def depth(r):
+              s=r['s'];b=r['src']=='B'
+              t=now()
+              book=get(B+'depth',symbol=s+'USDT',limit=100) if b else get(G+'order_book',currency_pair=s+'_USDT',limit=100)
+              bid,ask=(float(book[k][0][0]) for k in ('bids','asks'))
+              mid=(bid+ask)/2
+              r.update(spread=pct(ask,bid),book_time=now(),mid=mid)
+              for k in ('bids','asks'):
+                  r[k]=sum(float(p)*float(q) for p,q,*_ in book[k] if abs(pct(float(p),mid))<=1)
+              return now()-t<=8 and 0<=r['spread']<=.4 and min(r['bids'],r['asks'])>=5000 and abs(pct(mid,r['price']))<=2
+
+          def futures(r):
+              sym=r['s']+'USDT'
+              def series(path,key):
+                  a=get(F+path,symbol=sym,period='1h',limit=6)
+                  t=int(a[-1]['timestamp'])//1000
+                  if not 0<=now()-t<=3600 or any(y['timestamp']-x['timestamp']!=3600000 for x,y in zip(a,a[1:])):raise ValueError()
+                  return t,[float(x[key]) for x in a]
+              try:
+                  t,v=series('openInterestHist','sumOpenInterest')
+                  r.update(oi_time=t,oi1=pct(v[-1],v[-2]),oi4=pct(v[-1],v[-5]))
+              except Exception:pass
+              try:
+                  p=get('https://fapi.binance.com/fapi/v1/premiumIndex',symbol=sym)
+                  if 0<=now()-p['time']/1000<900:r.update(funding=float(p['lastFundingRate'])*100,ft=p['time']//1000)
+              except Exception:pass
+              if r['status']=='recovery_check':
+                  try:
+                      u,x=series('topLongShortPositionRatio','longShortRatio')
+                      t,y=series('globalLongShortAccountRatio','longShortRatio')
+                      if t==u:r.update(top=x[-1],crowd=y[-1],position_time=t)
+                      if t==u and x[-1]>1>y[-1]:r['status']='recovery_review'
+                  except Exception:pass
+
+          def verify(r,other):
+              try:
+                  if r['src']=='G':
+                      if not gateflow(r):return 'partial_trades'
+                      if classify(r)!='check':return 'no_buy'
+                  if not depth(r):return 'depth_fail'
+                  if 'avg7' not in r:return 'short_history'
+                  if r['w15'][0]<3 and r['w5'][0]<2:return 'no_ratio'
+                  if other and other.get('end')==r['end'] and abs(pct(other['price'],r['price']))<=1:
+                      if other['src']=='G' and other['w15'][5] is None:gateflow(other)
+                      r['other15']=other['w15'][5]
+                      if (r['other15'] or 0)<-.2*other['w15'][1]:return 'conflict'
+                  futures(r)
+                  return 'yellow'
+              except Exception:return 'verification_gap'
+          def dex(end):
+              rows=[]
+              for net,chain in [('base','base'),('solana','solana'),('eth','ethereum'),('bsc','bsc'),('arbitrum','arbitrum'),('polygon_pos','polygon')]:
+                  try:
+                      typ=['pools','new_pools','trending_pools'][(end//300)%3]
+                      pools=get(GT+net+'/'+typ)['data']
+                      picks=[]
+                      for p in pools:
+                          a=p['attributes']
+                          if float(a.get('reserve_in_usd') or 0)>=100000 and abs(float(a['price_change_percentage'].get('h24') or 100))<20:
+                              picks.append(p)
+                      rows.append(dict(chain=chain,status='pools',total=len(pools),eligible=len(picks),received=now()))
+                      if not picks:continue
+                      p=max(picks,key=lambda p:float(p['attributes']['volume_usd'].get('m5') or 0))
+                      a=p['attributes'];addr=a['address']
+                      if not re.fullmatch('[a-zA-Z0-9]{20,100}',addr):continue
+                      same=lambda x,y:x==y if net=='solana' else x.lower()==y.lower()
+                      def token(k):return p['relationships'][k+'_token']['data']['id'].split('_')[-1]
+                      q=next(q for q in get(DS+chain+'/'+addr)['pairs'] if q['chainId']==chain and same(q['pairAddress'],addr) and
+                             all(same(q[k+'Token']['address'],token(k)) for k in ('base','quote')))
+                      liq=float(q['liquidity']['usd'])
+                      if liq<100000 or abs(float(q['priceChange']['h24']))>=20:continue
+                      data=get(GT+net+'/pools/'+addr+'/ohlcv/minute',aggregate=5,limit=301,currency='usd')['data']['attributes']['ohlcv_list']
+                      m=sorted((int(t),float(o),float(h),float(l),float(c),float(v),None) for t,o,h,l,c,v,*_ in data if t<end)
+                      if len(m)<289 or m[-1][0]!=end-300 or any(y[0]-x[0]!=300 for x,y in zip(m,m[1:])):raise ValueError()
+                      r=measure(m)
+                      if abs(pct(float(q['priceUsd']),r['price']))>3:continue
+                      rows.append(dict(r,chain=chain,pool=addr,token=token('base'),pair=a['name'],liq=liq,received=now(),
+                                       status='security_unverified',screen=classify(r)))
+                  except Exception as e:rows.append(dict(chain=chain,status='missing_'+type(e).__name__))
+              return rows
+
+          def connect(path):
+              db=sqlite3.connect(path)
+              db.executescript("""
+              CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY,mode,src,s,bar,sent,price,detail,UNIQUE(mode,src,s,bar));
+              CREATE TABLE IF NOT EXISTS results(id,h,ret,peak,dip,btc,up,down,PRIMARY KEY(id,h));
+              CREATE TABLE IF NOT EXISTS checks(t,src,s,status,price,PRIMARY KEY(t,src,s));
+              CREATE TABLE IF NOT EXISTS kv(k PRIMARY KEY,v);
+              CREATE INDEX IF NOT EXISTS ix ON checks(src,s,t);
+              """)
+              return db
+          def outcome(a,t,p,h):
+              # Never credit a high/low in the minute containing a non-aligned delivery.
+              start=((t+59)//60)*60;end=(t//60+h*60)*60
+              rows=[r for r in a if start<=r[0]<end]
+              if [r[0] for r in rows]!=list(range(start,end,60)):raise ValueError('gap')
+              high=pct(max(x[2] for x in rows),p);low=pct(min(x[3] for x in rows),p)
+              return (pct(rows[-1][4],p),high,low,int(high>=20-1e-8),int(low<=-10+1e-8))
+          def history(src,s,t,h):
+              end=(t//60+h*60)*60
+              a=bars(src,s,end,min(900,h*60),60)
+              if h==24:a=bars(src,s,end-900*60,540,60)+a
+              return a
+          def settle(db):
+              todo=list(db.execute('SELECT id,src,s,sent,price FROM alerts WHERE sent>? ORDER BY id',(now()-7*86400,)))
+              budget=24
+              for i,src,s,t,p in todo:
+                  for h in [1,4,24]:
+                      if now()<t+h*3600+60 or db.execute('SELECT 1 FROM results WHERE id=? AND h=?',(i,h)).fetchone():continue
+                      if budget<=0:db.commit();return
+                      budget-=1
+                      try:
+                          ret,hi,lo,up,dn=outcome(history(src,s,t,h),t,p,h)
+                          btc=None
+                          try:
+                              a=history(src,'BTC',t,h)
+                              if a[0][0]==t//60*60:btc=outcome(a,t,a[0][1],h)[0]
+                          except Exception:pass
+                          db.execute('INSERT INTO results VALUES(?,?,?,?,?,?,?,?)',(i,h,ret,hi,lo,btc,up,dn))
+                      except Exception:errors['outcome_gap']+=1
+              db.commit()
+          def missed(db,r):
+              t=r['end'];s=r['s'];src=r['src']
+              # Only prior observations. A warning after the rise started cannot be a hit.
+              prior=list(db.execute('SELECT t,status,price FROM checks WHERE src=? AND s=? AND t>=? AND t<? AND price>0 ORDER BY t',(src,s,t-86400,t)))
+              if not prior:return 'no_history'
+              low=min(prior,key=lambda a:a[2])
+              if pct(r['price'],low[2])<20:return 'no_observed_crossing'
+              return dict(low=low,preceding=prior[-6:],warnings=list(db.execute('SELECT mode,sent,price FROM alerts WHERE src=? AND s=? AND sent BETWEEN ? AND ?',(src,s,low[0]-86400,low[0]))))
+
+          def stamp(r):
+              w,f,h=r['w5'],r['w15'],r['w60']
+              def val(k):return 'N/A' if r.get(k) is None else f'{r[k]:+.3f}'
+              return (f"🟡 {r['s']}/USDT • {'Binance' if r['src']=='B' else 'Gate'} • {r['price']:.10g} USDT (kapanış)\n"
+                      f"{tsi(r['end'])} TSİ • 15dk {f[4]:+.2f}% • 1sa {h[4]:+.2f}% • 24sa {r['p24']:+.2f}%\n"
+                      f"5/15/60dk önceki 7g medyanına göre {w[0]:.1f}× / {f[0]:.1f}× / {h[0]:.1f}×\n"
+                      f"5/15dk hacim {w[1]:,.0f} / {f[1]:,.0f} • net {w[5]:+,.0f} / {f[5]:+,.0f} USDT\n"
+                      f"±%1 alış/satış {r['bids']:,.0f}/{r['asks']:,.0f} • spread %{r['spread']:.2f}\n"
+                      f"Diğer borsa aynı sembol 15dk net {val('other15')} • OI 1/4sa %{val('oi1')}/%{val('oi4')}\n"
+                      "Ön uyarı. Balina, haber ve bağımsız kimlik teyidi eksik.")
+          def recent(db,mode,s,t):
+              return db.execute('SELECT 1 FROM alerts WHERE mode=? AND s=? AND sent>?',(mode,s,t-86400)).fetchone()
+          def rank(r):
+              return min(12,max(r['w5'][0],r['w15'][0]))+2*(r['prev15']>0 and r['w15'][5]>0)+2*((r.get('other15') or 0)>0)
+          def performance(db,out,mode):
+              # Past-due incomplete cases cannot be treated as losses or wins.
+              items=[]
+              for h in (1,4,24):
+                  n=hit=down=both=pending=missing=0
+                  returns=[]
+                  for sent,ret,up,dn in db.execute("SELECT sent,ret,up,down FROM alerts a LEFT JOIN results b ON a.id=b.id AND b.h=? WHERE mode=?",(h,mode)):
+                      if sent+h*3600>now():pending+=1
+                      elif ret is None:missing+=1
+                      else:
+                          n+=1;hit+=up;down+=dn;both+=up*dn;returns.append(ret)
+                  items.append(dict(hours=h,mode=mode,n=n,pending=pending,missing=missing,
+                      counts=None if missing or not n else dict(peak20=hit,dip10=down,both=both,neither=n-hit-down+both),
+                      mean_known=st.mean(returns) if returns else None))
+              (out/'performance.json').write_text(json.dumps(items,indent=2))
+          def export(db,out):
+              for name in ('alerts','results'):
+                  cur=db.execute('SELECT * FROM '+name)
+                  with (out/(name+'.csv')).open('w') as f:
+                      w=csv.writer(f);w.writerow([d[0] for d in cur.description]);w.writerows(cur)
+          def main():
+              mode=os.getenv('MODE','shadow')
+              if mode not in ['test','shadow','scan']:raise SystemExit('mode')
+              out=Path('report');out.mkdir(exist_ok=True)
+              db=connect('state.db')
+              if db.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise SystemExit('state error')
+              start=now();end=(start-5)//300*300
+              fresh=not db.execute('select 1 from kv').fetchone()
+              observed={};jobs=[];allrows=[];by={}
+              with ThreadPoolExecutor(10) as pool:
+                  dexjob=pool.submit(dex,end)
+                  for src in ['B','G']:
+                      try:market=universe(src)
+                      except Exception:errors[src+'_unavailable']+=1;continue
+                      observed[src]=len(market)
+                      for s in sorted(set(market)|set(WATCH),key=lambda x:(x not in WATCH,x)):
+                          status=''
+                          if not symbol_ok(s):status='excluded'
+                          elif s not in market:status='not_listed'
+                          elif mode=='test' and s not in WATCH:status='test_skip'
+                          elif market[s][0]<400000 and s not in WATCH:status='low_turnover'
+                          elif market[s][2] and not 0<=now()-market[s][2]<=900:status='stale_ticker'
+                          if status:allrows.append(dict(s=s,src=src,status=status))
+                          else:jobs.append((src,s,end))
+                  jobs.sort(key=lambda j:j[1] not in WATCH)
+                  for r in pool.map(scan,jobs):
+                      allrows.append(r);by[r['src'],r['s']]=r
+                  dx=dexjob.result()
+              eligible=[]
+              for r in allrows:
+                  if 'end' not in r:continue
+                  if r['s']=='BTC':r['status']='benchmark'
+                  btc=by.get((r['src'],'BTC'),{})
+                  if 'w15' in btc:r['vs_btc15']=r['w15'][4]-btc['w15'][4]
+                  if r['status'] in ('check','need_trades'):eligible.append(r)
+                  if r['status']=='late' and r['p24']>=20:r['audit']=missed(db,r)
+              eligible.sort(key=lambda r:(r['s'] in WATCH,max(r['w5'][0],r['w15'][0])),reverse=True)
+              def check(r):
+                  if now()-end>840:r['status']='expired';return
+                  other=by.get(('B' if r['src']=='G' else 'G',r['s']))
+                  r['status']=verify(r,dict(other) if other else None)
+              recovery=[r for r in allrows if r['status']=='recovery_check']
+              with ThreadPoolExecutor(5) as pool:
+                  list(pool.map(futures,recovery[:12]))
+                  list(pool.map(check,eligible[:40]))
+              for r in eligible[40:]:r['status']='verification_budget'
+              used=db.execute("SELECT count(*) FROM alerts WHERE mode=? AND sent>?",(mode,now()-3600)).fetchone()[0]
+              selected=[]
+              for r in sorted([r for r in eligible if r['status']=='yellow'],key=rank,reverse=True):
+                  if recent(db,mode,r['s'],now()):r['status']='cooldown'
+                  elif any(a['s']==r['s'] for a in selected):r['status']='duplicate'
+                  elif used+len(selected)>=3:r['status']='cap'
+                  elif not 0<=now()-end<=900:r['status']='expired'
+                  elif now()-r['book_time']>120:r['status']='old_depth'
+                  else:selected.append(r)
+              valid=sum('end' in r for r in allrows)
+              counts=Counter(r['status'] for r in allrows)
+              totals={src:sum(r['src']==src and 'end' in r for r in allrows) for src in ('B','G')}
+              summary=(f"Radar V3 • {mode} • {tsi(end)} TSİ\n"
+                       f"Binance {totals['B']} • Gate {totals['G']} • mum verisi {valid}/{len(jobs)}\n"
+                       f"Geç {counts['late']} • sessiz {counts['quiet']} • toparlanma inceleme {counts['recovery_review']}\n"
+                       f"DEX {sum(x.get('total',0) for x in dx)} havuz, yalnız inceleme. "
+                       f"{'Geçmiş yok. ' if fresh else ''}Eksik kaynaklar raporda.")
+              if errors:summary+='\nVeri eksikleri: '+', '.join(list(errors)[:4])
+              if not valid:summary+='\nUYARI: CEX verisi alınamadı.'
+              elif not selected:summary+='\nTaranabilen kapsamda güvenilir erken sinyal yok.'
+              if mode!='test':
+                  for r in allrows:
+                      db.execute('INSERT OR REPLACE INTO checks VALUES(?,?,?,?,?)',(end,r['src'],r['s'],r['status'],r.get('price')))
+                  db.execute('DELETE FROM checks WHERE t<?',(end-3*86400,))
+                  db.execute("INSERT OR REPLACE INTO kv VALUES('last',?)",(end,))
+                  db.commit()
+              (out/'audit.json').write_text(json.dumps(dict(end=end,start=start,markets=observed,counts=counts,cex=allrows,dex=dx),ensure_ascii=False,indent=1))
+              if mode in ('shadow','test'):
+                  audit=['','Kapsam kontrolü • B Binance / G Gate']
+                  for sym in WATCH:
+                      status={r['src']:r['status'] for r in allrows if r['s']==sym}
+                      audit.append(f"{sym} • B {status.get('B','offline')} • G {status.get('G','offline')}")
+                  summary+='\n'+'\n'.join(audit)
+              print(summary,counts,flush=True)
+              last=db.execute("SELECT v FROM kv WHERE k='heartbeat'").fetchone()
+              if mode=='test':notify(summary+'\nTest mesajı, alarm üretilmedi.')
+              elif mode=='scan' and (selected or not last or now()-last[0]>=3600):
+                  sent=notify(summary+'\n\n'+'\n\n'.join(map(stamp,selected)))
+                  db.execute("INSERT OR REPLACE INTO kv VALUES('heartbeat',?)",(sent,))
+              else:sent=now()
+              if mode!='test':
+                  for r in selected:
+                      db.execute('INSERT OR IGNORE INTO alerts(mode,src,s,bar,sent,price,detail) VALUES(?,?,?,?,?,?,?)',
+                                 (mode,r['src'],r['s'],end,sent,r['price'],json.dumps(r)))
+                  db.commit()
+                  settle(db)
+              export(db,out)
+              performance(db,out,mode)
+              (out/'health.json').write_text(json.dumps(dict(errors=errors,finished=now(),sources=totals)))
+              (out/'summary.txt').write_text('~~~\n'+summary+'\n~~~\n')
+              db.close()
+              if not valid:raise SystemExit('No valid spot windows')
+          if __name__=='__main__':main()
+          RADAR_END
+          cat > test_radar.py <<'RADAR_END'
+          import unittest,os,tempfile,json
+          from unittest.mock import patch
+          import radar as r
+          T=1800000000
+          def series(n=2304,step=300):
+              return [(T+(i-n)*step,1,1,1,1,5000,500) for i in range(n)]
+          def spike():
+              a=series();a[-1]=(T-300,1,1.02,1,1.01,16000,5000)
+              return a
+          class Test(unittest.TestCase):
+              def test_universe(self):
+                  for x in ['TQQQB','QQQB','CRCLB','BTC3L','USDC','X/USDT']:self.assertFalse(r.symbol_ok(x))
+                  for x in ['PNUT','SI','BTW','CHZ','ONDO','BCH']:self.assertTrue(r.symbol_ok(x))
+              def test_cvd(self):
+                  self.assertEqual(r.parse('B',[300000,1,1,1,1,0,0,100,0,0,70])[6],40)
+                  self.assertIsNone(r.parse('G',[300,100,1,1,1,1])[6])
+              def test_median(self):
+                  x=r.measure(spike());self.assertEqual(x['w5'][:4],(3.2,16000,5000,2016))
+                  self.assertEqual(x['w15'][3],672);self.assertEqual(x['w60'][3],168)
+                  self.assertEqual(x['avg7'],1440000);self.assertEqual(r.classify(x),'check')
+              def test_late(self):
+                  a=spike();a[-10]=(a[-10][0],1,1.2,1,1,10000,0)
+                  self.assertEqual(r.classify(r.measure(a)),'late')
+              def test_recovery(self):
+                  a=series()
+                  for i in range(48):a[i-48]=(a[i-48][0],1-i*.003,1-i*.003,1-(i+1)*.003,1-(i+1)*.003,5000,500)
+                  self.assertEqual(r.classify(r.measure(a)),'recovery_check')
+              def test_sell(self):
+                  a=spike();a[-1]=(*a[-1][:-1],-4000)
+                  self.assertEqual(r.classify(r.measure(a)),'no_buy')
+              def test_bad_bars(self):
+                  with patch.object(r,'get',return_value=[[1000,1,1,1,1,0,0,500,0,0,100]]):
+                      with self.assertRaises(ValueError):r.bars('B','SI',T)
+              def test_high_low(self):
+                  a=series(60,60);a[0]=(T-3600,1,3,.2,1,100,0)
+                  self.assertEqual(r.outcome(a,T-3595,1,1)[3:],(0,0))
+                  self.assertEqual(r.outcome(a,T-3600,1,1)[3:],(1,1))
+                  with self.assertRaises(ValueError):r.outcome(a[2:],T-3600,1,1)
+              def test_gate_missing(self):
+                  with patch.object(r,'get',return_value=[]):
+                      self.assertEqual(r.verify(dict(r.measure(spike()),src='G',s='SI'),None),'partial_trades')
+              def test_pipeline(self):
+                  def fake(url,**kw):
+                      if url.endswith('depth'):return {'bids':[[1.009,9000]],'asks':[[1.011,9000]]}
+                      raise ValueError()
+                  def hist(src,s,end,n=1000,step=300):
+                      return [i for i in spike() if end-300*n<=i[0]<end]
+                  path=os.getcwd()
+                  with tempfile.TemporaryDirectory() as d,patch.object(r,'now',return_value=T+8),patch.object(r,'get',side_effect=fake),patch.object(r,'bars',side_effect=hist),patch.object(r,'universe',side_effect=lambda src:{x:(5e7,0,T) for x in ['SI','PNUT','ONDO','BTW','CRCLB']} if src=='B' else {}),patch.object(r,'notify',return_value=T+10) as send:
+                      try:
+                          os.chdir(d);os.environ['MODE']='shadow';r.main();send.assert_not_called()
+                          os.environ['MODE']='scan';r.main();r.main();send.assert_called_once()
+                          db=r.connect('state.db')
+                          self.assertEqual(db.execute("select count(*) from alerts where mode='scan'").fetchone()[0],3)
+                          db.close()
+                      finally:os.chdir(path)
+          if __name__=='__main__':unittest.main()
+          RADAR_END
+          python3 -m unittest -q test_radar > self-test.log
+      - uses: actions/cache/restore@v4
+        with:
+          path: state.db
+          key: yigit-state-3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: yigit-state-3-
+      - name: Scan
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ env.MODE != 'shadow' && secrets.TELEGRAM_BOT_TOKEN || '' }}
+          TELEGRAM_CHAT_ID: ${{ env.MODE != 'shadow' && secrets.TELEGRAM_CHAT_ID || '' }}
+        run: python3 radar.py
+      - name: Save observations
+        if: always() && env.MODE != 'test' && hashFiles('state.db') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state.db
+          key: yigit-state-3-${{ github.run_id }}-${{ github.run_attempt }}
+      - if: always()
+        run: |
+          if test -f report/summary.txt; then cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"; fi
+      - if: always() && (github.event_name == 'workflow_dispatch' || failure())
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-v3-report
+          path: report/
+          retention-days: 3
+  lab:
+    if: inputs.mode == 'pilot' || inputs.mode == 'long'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    env:
+      SIZE: ${{ inputs.mode }}
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - run: |
+          python3 -m venv labenv
+          labenv/bin/python -m pip install --only-binary=:all: numpy==2.2.6 pandas==2.2.3 scikit-learn==1.6.1
+      - name: Walk forward
+        run: |
+          cat > lab.py <<'RADAR_END'
+          """Radar Lab V3. Offline research only. All timestamps UTC."""
+          import io,os,time,zipfile,threading,urllib.request as http,urllib.parse as url,urllib.error as err
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.pipeline import make_pipeline
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.impute import SimpleImputer
+          from sklearn.metrics import average_precision_score
+
+          GROUP="""DASH PEPE XLM HOME SKYAI TIA ORCA PARTI POL TRB CFG MET EUL WOO ARB OP APT SUI FIL NOICE
+          ATOM NEAR LINK UNI LDO AAVE CRV SNX HYPE ENA INJ RUNE STX AVAX DOT LTC BCH ETC ZEC XMR
+          ICP FET RENDER TAO WLD SEI JUP JTO PYTH PENDLE ONDO WIF BONK SHIB FLOKI DOGE ADA XRP SOL BNB
+          GALA SAND MANA AXL AXS CHZ IMX GMT APE ALGO VET HBAR QNT KAS IOTA THETA EGLD EOS NEO XTZ
+          CAKE COMP MKR YFI SUSHI 1INCH DYDX GRT ZRX BAT MASK LRC ENS LPT ANKR SKL KAVA CELO MINA ROSE
+          FLOW AR ASTR KSM ZIL ZEN CFX LUNA LUNC BLUR JST GMX RDNT STRK ZK ZRO ALT MANTA DYM ETHFI
+          PIXEL PORTAL RONIN NOT TON DOGS HMSTR CATI NEIRO TURBO BOME MEME PEOPLE PNUT ACT TRUMP PENGU ME MELANIA BIO
+          VIRTUAL AI AGIX OCEAN RNDR GNO AKT AIXBT KAITO GRASS MOVE BERA IP KAIA SAGA REZ IO LISTA OMNI AEVO
+          ZETA NTRN MAV MTL RSR STORJ SXP BAND ICX QTUM ONE WAXP COTI OGN OXT HOT DENT IOST RVN DGB
+          TWT BTT FTM MATIC WAVES OMG FTT LINA ALPHA REEF FIDA RAY API3 ACH UMA HIGH AUDIO GLM GAS 
+          ARK NKN STG ID EDU CYBER MAGIC YGG BICO POLYX AGLD C98 ILV SSV BEL DUSK DODO BAKE CKB CHR"""
+          SYMS=list(dict.fromkeys(x+"USDT" for x in ("PNUT SI HOME NOICE SKYAI DIA BTW ONDO CHZ BTC "+GROUP).split()))
+          SIZE=os.getenv("SIZE","pilot")
+          N,M,CAP={"pilot":(20,12,120),"wide":(200,24,500),"long":(200,36,600)}[SIZE]
+          ROOT="https://data.binance.vision/data/"
+          OUT=Path("report")
+          OUT.mkdir(exist_ok=True)
+          end=pd.Timestamp.now(tz="UTC").tz_localize(None).normalize().replace(day=1)
+          months=pd.date_range(end-pd.DateOffset(months=M),periods=M,freq="MS")
+          log=[]
+          lock=threading.Lock()
+          FEATURES="r5 r15 r60 sameHour flow1 flow4 flowPrev ch1 ch4 ch24 ch72 risk vol24 downCVD funding".split()
+          def stamp(x):
+              return pd.to_datetime(x,unit="us" if x.iloc[0]>1e14 else "ms")
+          def download(path):
+              for attempt in range(2):
+                  try:
+                      with http.urlopen(ROOT+path,timeout=15) as f: raw=f.read(8000001)
+                      if len(raw)>8000000:raise ValueError("size")
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          if len(z.infolist())!=1 or z.infolist()[0].file_size>12000000:raise ValueError("zip")
+                          return io.BytesIO(z.read(z.namelist()[0]))
+                  except err.HTTPError as e:
+                      if e.code in (403,404,451) or attempt:raise
+                      time.sleep(3 if e.code==429 else 1)
+                  except (OSError,zipfile.BadZipFile):
+                      if attempt:raise
+                      time.sleep(1)
+          def read(path,kind):
+              try:
+                  buf=download(path)
+                  if kind=="spot":
+                      x=pd.read_csv(buf,header=None,usecols=[0,1,2,3,4,7,10])
+                      x.columns=["t","o","h","l","c","q","b"]
+                      x=x.apply(pd.to_numeric,errors="coerce").dropna()
+                      x.index=stamp(x.pop("t"))
+                      x=x[(x.l>0)&(x.h>=x[["o","c"]].max(axis=1))&(x.l<=x[["o","c"]].min(axis=1))&(x.b>=0)&(x.b<=x.q+.01)&(x.index.minute%5==0)]
+                  elif kind=="fund":
+                      x=pd.read_csv(buf)
+                      x.index=stamp(x.calc_time)
+                      x=x[["last_funding_rate"]].astype(float)
+                  else:
+                      x=pd.read_csv(buf)
+                      x.index=pd.to_datetime(x.create_time,utc=True).dt.tz_localize(None)
+                      x=x[["sum_open_interest","sum_toptrader_long_short_ratio","count_long_short_ratio"]].astype(float)
+                  if not len(x):raise ValueError("empty")
+                  log.append((path,"ok",len(x)))
+                  return x
+              except Exception as e:
+                  log.append((path,str(getattr(e,"code",type(e).__name__)),0))
+                  return None
+          def make(x,fund):
+              # Index = bar open. Evaluate only at whole hours, after 12th completed 5m bar.
+              x=x.sort_index()
+              x=x[~x.index.duplicated()].asfreq("5min")
+              x["delta"]=2*x.b-x.q
+              pos=np.flatnonzero(x.index.minute==55)
+              a=pd.DataFrame(index=x.index[pos]+pd.Timedelta(minutes=5))
+              def pick(s):return s.iloc[pos].to_numpy()
+              def change(n):return 100*(x.c/x.c.shift(n)-1)
+              for n in (1,3,12):
+                  v=x.q.rolling(n).sum()
+                  # Previous 12 disjoint windows like the live scanner.
+                  mat=np.array([pick(v.shift(j*n)) for j in range(1,13)])
+                  med=np.median(mat,axis=0)
+                  a["r"+str(n*5)]=pick(v)/np.where(med>0,med,np.nan)
+              q=x.q.rolling(12).sum()
+              med=np.median([pick(q.shift(j*288)) for j in range(1,8)],axis=0)
+              a["sameHour"]=pick(q)/np.where(med>0,med,np.nan)
+              d=x.delta.rolling(12).sum()
+              a["flow1"]=pick(d/q)
+              a["flowPrev"]=pick((d/q).shift(12))
+              a["flow4"]=pick(x.delta.rolling(48).sum()/x.q.rolling(48).sum())
+              for n in (1,4,24,72):a["ch"+str(n)]=pick(change(n*12))
+              a["risk"]=pick(change(1).rolling(288).std())
+              a["vol24"]=np.log1p(pick(x.q.rolling(288).sum()))
+              a["downCVD"]=((a[["ch24","ch72"]].min(axis=1)<=-8)&(a.ch1<0)&(a.ch4<0)&(a.flow1>0)&(a.flowPrev>0)).astype(int)
+              a["fixed"]=(a.r60>=3)&(a.flow1>=.15)&(a.ch1.abs()<=3)&(pick(q)>=10000)
+              a["funding"]=np.nan
+              if fund is not None:
+                  f=fund.sort_index()
+                  a["funding"]=f[~f.index.duplicated()].last_funding_rate.reindex(a.index-pd.Timedelta(minutes=5),method="ffill",tolerance=pd.Timedelta(hours=9)).values
+              ok=(pick(x.q.rolling(2028).count())==2028)&(a.vol24>=np.log1p(500000))
+              a["range24"]=pick(x.h.rolling(288).max()/x.l.rolling(288).min())
+              # Entry 5 minutes after observation. Missing outcomes kept visible.
+              entry=x.o.shift(-2)
+              a["entry"]=pick(entry)
+              for h in (1,4,24,72):
+                  n=12*h
+                  a["ret"+str(h)]=pick(100*(x.c.shift(-n-1)/entry-1)).round(7)
+                  a["peak"+str(h)]=pick(100*(x.h.rolling(n).max().shift(-n-1)/entry-1))
+                  a["dip"+str(h)]=pick(100*(x.l.rolling(n).min().shift(-n-1)/entry-1))
+                  a.loc[a["peak"+str(h)].isna(),"ret"+str(h)]=np.nan
+              a["eligible"]=(a.ch24<20)&(a.ch1.abs()<=3)&(a.range24<1.20)&(pick(q)>=10000)
+              return a[ok].replace([np.inf,-np.inf],np.nan)
+          def collect(sym):
+              spots=[];funds=[]
+              for month in months:
+                  m=month.strftime("%Y-%m")
+                  s=read(f"spot/monthly/klines/{sym}/5m/{sym}-5m-{m}.zip","spot")
+                  if s is None:continue
+                  spots.append(s)
+                  f=read(f"futures/um/monthly/fundingRate/{sym}/{sym}-fundingRate-{m}.zip","fund")
+                  if f is not None:funds.append(f)
+              if not spots:return None
+              a=make(pd.concat(spots),pd.concat(funds) if funds else None)
+              a["symbol"]=sym
+              print(sym,len(a),flush=True)
+              return a
+          def model_score(train,test,target):
+              # rank only, no calibrated probabilities
+              if min(target.sum(),(~target).sum())<30:return np.full(len(test),np.nan)
+              mdl=make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),
+                                StandardScaler(),LogisticRegression(C=.1,max_iter=300))
+              mdl.fit(train[FEATURES].clip(-100,100),target)
+              return mdl.decision_function(test[FEATURES].clip(-100,100))
+          def folds(a):
+              out=[]
+              for start in months[M//2:]:
+                  train=a[(a.index<start-pd.Timedelta(hours=73))&a.peak24.notna()&a.dip24.notna()&a.eligible]
+                  test=a[(a.index>=start)&(a.index<start+pd.DateOffset(months=1))].copy()
+                  if test.empty:continue
+                  train=train.iloc[::max(1,(len(train)+249999)//250000)]
+                  test['up']=model_score(train,test,train.peak24>=20)
+                  test['risk_score']=model_score(train,test,train.dip24<=-10)
+                  test['adjusted']=test.up-test.risk_score
+                  test['random']=pd.util.hash_pandas_object(test[['symbol']],index=True).values
+                  out.append(test)
+              if not out:raise ValueError('no test rows')
+              return pd.concat(out)
+          def select(a,k):
+              # common eligible universe and a common hourly budget, cooldown applied BEFORE selection
+              b=a[a.eligible & a.adjusted.notna()].sort_values(k,ascending=False).sort_index(kind='stable')
+              last={};chosen=[];prev=None
+              for j,(t,s) in enumerate(zip(b.index,b.symbol)):
+                  if t==prev or (s in last and t-last[s]<pd.Timedelta(hours=24)):continue
+                  last[s]=prev=t;chosen.append(j)
+              return b.iloc[chosen].assign(rule=k)
+          def stats(g):
+              ok=g.dropna(subset=['peak24','dip24'])
+              up=ok.peak24>=20;dn=ok.dip24<=-10
+              return dict(n=len(ok),missing=len(g)-len(ok),plus=int(up.sum()),minus=int(dn.sum()),both=int((up&dn).sum()),
+                  neither=int((~up&~dn).sum()),only_plus=int((up&~dn).sum()),net4=g.ret4.mean()-.2,
+                  net24=g.ret24.mean()-.2,median24=g.ret24.median()-.2,btc_excess24=(g.ret24-g.btc24).mean())
+          def main():
+              with ThreadPoolExecutor(4) as pool:parts=[p for p in pool.map(collect,SYMS[:N]) if p is not None and len(p)]
+              if not parts:raise SystemExit("Arşiv verisi yok")
+              a=folds(pd.concat(parts).sort_index(kind='stable'))
+              a['btc24']=a.loc[a.symbol=='BTCUSDT','ret24'].reindex(a.index).values
+              a=a[a.symbol!='BTCUSDT']
+              a.loc[a.symbol.isin(SYMS[:9]),['symbol','eligible','up','risk_score','adjusted','ch1','ch24','r5','r15','flow1','peak24','dip24']].to_csv(OUT/'focus.csv.gz',index_label='utc')
+              report=[f'Lab V3 | {len(parts)}/{N} seri | hedef {M} ay | aylık ileri test',
+                      'Her yönteme aynı aday havuzu, saatte en fazla bir seçim, çift başına 24 saat bekleme.',
+                      '5 dk gecikmeli referans. 4/24 saat ortalamasında varsayımsal %0,2 gider.']
+              events=[];summary=[]
+              for k in ['random','up','adjusted']:
+                  g=select(a,k);events.append(g)
+                  z=stats(g)
+                  report.append(f"{k} • N={z['n']} • +%20 {z['plus']} • −%10 {z['minus']} • ikisi {z['both']} • hiçbiri {z['neither']} • eksik {z['missing']} • 4sa %{z['net4']:.2f} • 24sa %{z['net24']:.2f}")
+                  for month,x in g.groupby(g.index.strftime('%Y-%m')):summary.append(dict(month=month,rule=k,**stats(x)))
+              pd.concat(events).to_csv(OUT/'events.csv.gz',index_label='utc')
+              pd.DataFrame(summary).to_csv(OUT/'monthly.csv',index=False)
+              report+=['Sabit seçilmiş evren, tek borsa. Bu karşılaştırma canlı filtrelerin testi değildir. Zirve gerçekleşmiş kâr değildir.']
+              msg='\n'.join(report).replace('nan','N/A')
+              print(msg);(OUT/'summary.txt').write_text(msg)
+          if __name__=='__main__':
+              try:main()
+              finally:pd.DataFrame(log,columns=['path','status','rows']).to_csv(OUT/'coverage.csv',index=False)
+          RADAR_END
+          cat > test_lab.py <<'RADAR_END'
+          import unittest,numpy as np,pandas as pd
+          import lab
+          class Lab(unittest.TestCase):
+              def test_leak(self):
+                  i=pd.date_range('2025-01-01',periods=3500,freq='5min')
+                  x=pd.DataFrame(dict(o=1.,c=1.,h=1.,l=1.,q=5000.,b=3000.),index=i)
+                  a=lab.make(x,None);t=a.index[1]
+                  x.loc[t,'h']=2
+                  x.loc[t+pd.Timedelta(minutes=5),'h']=1.25
+                  x.loc[t+pd.Timedelta(minutes=5),'l']=.8
+                  b=lab.make(x,None)
+                  self.assertEqual(b.loc[t,'peak24'],25)
+                  self.assertAlmostEqual(b.loc[t,'dip24'],-20)
+                  pd.testing.assert_series_equal(a.loc[t,lab.FEATURES],b.loc[t,lab.FEATURES])
+              def test_both(self):
+                  g=pd.DataFrame(dict(peak24=[20,0,21,0,np.nan],dip24=[-10,-11,0,0,0],ret4=[0]*5,ret24=[0]*5,btc24=[0]*5))
+                  d=lab.stats(g)
+                  self.assertEqual([d[k] for k in ['n','missing','plus','minus','both','neither']],[4,1,2,2,1,1])
+              def test_training(self):
+                  rng=np.random.default_rng(1)
+                  idx=pd.date_range(lab.months[0],periods=6000,freq='h')
+                  a=pd.DataFrame(rng.normal(size=(6000,len(lab.FEATURES))),index=idx,columns=lab.FEATURES)
+                  a['eligible']=True;a['symbol']='A';a['peak24']=rng.uniform(0,25,len(a));a['dip24']=rng.uniform(-20,0,len(a))
+                  b=lab.folds(a)
+                  self.assertTrue(b.adjusted.notna().all())
+                  self.assertTrue((lab.select(b,'adjusted').index.to_series().diff().dropna()>=pd.Timedelta('24h')).all())
+          RADAR_END
+          SIZE=pilot labenv/bin/python -m unittest -q test_lab
+          labenv/bin/python lab.py
+          cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-lab-v3
+          path: report/
+          retention-days: 7
