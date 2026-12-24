@@ -450,9 +450,9 @@ jobs:
                           status=''
                           if not symbol_ok(s):status='excluded'
                           elif s not in market:status='not_listed'
-                      elif s!='BTC' and (src=='G' or s in assets) and not safe_asset(assets.get(s)):status='excluded_metadata'
-                      elif s!='BTC' and s not in assets:status='unknown_asset'
-                      elif mode=='test' and s not in WATCH:status='test_skip'
+                          elif s!='BTC' and (src=='G' or s in assets) and not safe_asset(assets.get(s)):status='excluded_metadata'
+                          elif s!='BTC' and s not in assets:status='unknown_asset'
+                          elif mode=='test' and s not in WATCH:status='test_skip'
                           elif market[s][0]<400000 and s not in WATCH:status='low_turnover'
                           elif market[s][2] and not 0<=now()-market[s][2]<=900:status='stale_ticker'
                           if status:allrows.append(dict(s=s,src=src,status=status))
