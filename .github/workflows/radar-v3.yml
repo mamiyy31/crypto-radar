@@ -48,14 +48,14 @@ jobs:
           lock=threading.Lock()
           assets={}
           def safe_asset(x):
-              if not x or x.get('trade_disabled') or x.get('delisted') or x.get('tokenized_security_info'):return False
+              if not x or x.get('trade_disabled') or x.get('delisted') or any(str(z or '').strip() for z in (x.get('tokenized_security_info') or {}).values()):return False
               cats=x.get('category') or []
               if any(str(k).lower() in {'stocks','stock','metals','indices','forex','commodities','etf','stablecoin','stablecoins','leveraged'} for k in cats):return False
               name=(x.get('name') or '').strip().lower()
-              return bool(name) and not re.search(r'\b(stock|leveraged|shares?|etf|xstocks?|bstocks?|stablecoin|gold|silver|treasuries|tokenized|tokenised|perpetual)\b|[235]x (long|short)',name)
+              return bool(name or (x.get('currency') in confirmed and x.get('chains'))) and not re.search(r'\b(stock|leveraged|shares?|etf|xstocks?|bstocks?|stablecoin|gold|silver|treasuries|tokenized|tokenised|perpetual)\b|[235]x (long|short)',name)
           # Only known cross-venue mappings qualify for independent confirmation.
           confirmed={'VVV':'venice','ONDO':'ondo','CHZ':'chiliz','BCH':'bitcoin cash','TIA':'celestia','ORCA':'orca','PNUT':'peanut','ZRO':'layerzero','MEME':'memecoin','PYTH':'pyth','TRB':'tellor','POL':'polygon','EUL':'euler'}
-          def mapped(s):return s in confirmed and confirmed[s] in assets.get(s,{}).get('name','').lower()
+          def mapped(s):return s in confirmed and confirmed[s] in (assets.get(s,{}).get('name') or '').lower()
           next_req=defaultdict(float)
           blocked=set()
           errors=Counter()
@@ -501,6 +501,10 @@ jobs:
                        f"DEX {sum(x.get('total',0) for x in dx)} havuz, yalnız inceleme. "
                        f"{'Geçmiş yok. ' if fresh else ''}Eksik kaynaklar raporda.")
               fresh_count=sum(0<=now()-x['end']<=900 for x in allrows if 'end' in x)
+              if mode=='shadow':
+                  for a in ('ONDO','VVV','AMDG','PNUT','CHZ'):
+                      row=assets.get(a,{})
+                      summary+='\n'+a+' '+str({k:row.get(k) for k in ['name','trade_disabled','delisted','tokenized_security_info','category']})[:280]
               summary+=f"\nTaze {fresh_count}/{len(jobs)} • ürün filtresi {counts['excluded_metadata']+counts['excluded']+counts['unknown_asset']} • Gate 4sa {sum(x.get('d4') is not None for x in pool4)}/{len(pool4)}"
               for x in [by.get(('G','VVV')) or by.get(('B','VVV'))]:
                   if x and 'end' in x:
