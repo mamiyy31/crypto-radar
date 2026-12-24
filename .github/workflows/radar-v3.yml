@@ -1,4 +1,4 @@
-name: Yigit Radar V3
+name: Yigit Radar V4
 on:
   workflow_dispatch:
     inputs:
@@ -40,10 +40,26 @@ jobs:
           F='https://fapi.binance.com/futures/data/'
           GT='https://api.geckoterminal.com/api/v2/networks/'
           DS='https://api.dexscreener.com/latest/dex/pairs/'
-          WATCH='PNUT SI HOME SKYAI NOICE DIA BTW CHZ BCH ONDO TIA ORCA PARTI POL TRB CFG MET EUL WOO BTC'.split()
+          WATCH='VVV PNUT SI HOME SKYAI NOICE DIA BTW CHZ BCH ONDO TIA ORCA PARTI POL TRB CFG MET EUL WOO BTC'.split()
           EX=set('ETH SOL BNB XRP TRX USDC FDUSD USDE TUSD DAI USDS USD1 USDP WBTC WETH PAXG XAUT EUR EURC TRY BRL EURI XUSD U USDD RLUSD USDF'.split())
           STOCK=set('TQQQB QQQB CRCLB SOXLB SPYB NVDAB TSLAB AAPLB METAB MSFTB GOOGB AMZNB MSTRB COINB PLTRB ANTB'.split())
+          EX.update('RWUSD USDY BFUSD USDT USD0 USUALUSD USDX USDB USDG USDT0 USDCV USDTB FRAX GUSD PYUSD DOLA GHO LUSD USDM USDTG USDR USDCB USDTZ EURT USR USDJ USDU USDCX USDH USDD USDTB USTC XAUT0'.split())
+          STOCK.update('AMDG AMZNG ANTG GOOGLB GOOGLG GOOGG AAPLG TSLAG NVDAG METAG MSFTG SPCX'.split())
           lock=threading.Lock()
+          assets={}
+          def safe_asset(x):
+              if not x or x.get('trade_disabled') or x.get('delisted')  :return False
+              info=x.get('tokenized_security_info') or {}
+              if not isinstance(info,dict) or info.get('isin') or info.get('current_multiplier'):return False
+              s=x.get('currency','');under=info.get('underlying')
+              if under and under!=s and not (s=='ONDO' and x.get('name')=='Ondo Finance' and under=='ON'):return False
+              cats=x.get('category') or []
+              if any(('stock' in str(k).lower() and not (k=='ondo-stocks' and s=='ONDO' and x.get('name')=='Ondo Finance')) or str(k).lower() in {'stocks','stock','metals','indices','forex','commodities','etf','stablecoin','stablecoins','leveraged'} for k in cats):return False
+              name=(x.get('name') or '').strip().lower()
+              return bool(name) and not re.search(r'\b(stock|leveraged|shares?|etf|xstocks?|bstocks?|stablecoin|gold|silver|treasuries|tokenized|tokenised|perpetual)\b|[235]x (long|short)',name)
+          # Only known cross-venue mappings qualify for independent confirmation.
+          confirmed={'VVV':'venice','ONDO':'ondo','CHZ':'chiliz','BCH':'bitcoin cash','TIA':'celestia','ORCA':'orca','PNUT':'peanut','ZRO':'layerzero','MEME':'memecoin','PYTH':'pyth','TRB':'tellor','POL':'polygon','EUL':'euler'}
+          def mapped(s):return s in confirmed and confirmed[s] in assets.get(s,{}).get('name','').lower()
           next_req=defaultdict(float)
           blocked=set()
           errors=Counter()
@@ -56,11 +72,17 @@ jobs:
                   with lock:
                       if host in blocked:raise RuntimeError('blocked')
                       start=max(time.monotonic(),next_req[host])
-                      next_req[host]=start+(.12 if host in ('api.gateio.ws','data-api.binance.vision') else .24)
+                      next_req[host]=start+(2.5 if host=='api.geckoterminal.com' else .12 if host in ('api.gateio.ws','data-api.binance.vision') else .24)
                   time.sleep(max(0,start-time.monotonic()))
                   try:
                       req=Request(url+'?'+urlencode(params),headers={'User-Agent':'YigitRadar/3','Accept':'application/json'})
-                      with urlopen(req,timeout=7) as f:data=json.loads(f.read(12000000))
+                      with urlopen(req,timeout=10) as f:
+                          raw=f.read(64000001)
+                          if len(raw)>64000000:raise ValueError('oversize')
+                          try:data=json.loads(raw)
+                          except (ValueError,UnicodeError):
+                              with lock:errors[host+'/'+urlsplit(url).path.split('/')[-1]+'/invalid_json_'+str(len(raw))]+=1
+                              raise
                       if isinstance(data,dict) and ('label' in data or int(data.get('code',0))<0):raise ValueError('api')
                       return data
                   except Exception as e:
@@ -83,14 +105,14 @@ jobs:
               raise RuntimeError('Telegram teslimi doğrulanamadı') from None
 
           def symbol_ok(s):
-              return bool(re.fullmatch('[A-Z0-9]{1,18}',s)) and s not in EX|STOCK and not re.search(r'(3L|3S|5L|5S|BULL|BEAR)$',s)
+              return bool(re.fullmatch('[A-Z0-9]{1,18}',s)) and s not in EX|STOCK and not re.search(r'([235][LS]|[235]X|[235](LONG|SHORT)|BULL|BEAR)$',s)
           def universe(src):
               if src=='B':
-                  info={x['symbol'] for x in get(B+'exchangeInfo')['symbols'] if x['status']=='TRADING'
+                  info={x['symbol'] for x in get(B+'exchangeInfo',permissions='SPOT',showPermissionSets='false')['symbols'] if x['status']=='TRADING'
                       and x.get('isSpotTradingAllowed') and x['quoteAsset']=='USDT' and not x.get('isTokenizedStock',False)}
                   return {x['symbol'][:-4]:(float(x['quoteVolume']),float(x['priceChangePercent']),int(x['closeTime'])//1000)
                       for x in get(B+'ticker/24hr') if x['symbol'] in info and x['symbol'].endswith('USDT')}
-              info={x['id'] for x in get(G+'currency_pairs') if x['trade_status']=='tradable' and not int(x.get('delisting_time') or 0) and x.get('type','normal') not in ('premarket','stock')}
+              info={x['id'] for x in get(G+'currency_pairs') if x['trade_status']=='tradable' and not int(x.get('delisting_time') or 0) and str(x.get('type') or 'normal').lower() in ('normal','spot') and x.get('quote')=='USDT'}
               return {x['currency_pair'][:-5]:(float(x['quote_volume'] or 0),float(x['change_percentage'] or 0),None)
                   for x in get(G+'tickers') if x['currency_pair'] in info and x['currency_pair'].endswith('_USDT')}
           # tuple: open second, open, high, low, close, quote volume, spot taker delta
@@ -143,10 +165,11 @@ jobs:
               if min(r['p24'],r['p72'] or 0)<=-8 and h[4]<0 and r['p4']<0 and all((r[k] or 0)>0 for k in ('d1','prev1')):return 'recovery_check'
               if abs(f[4])>3:return 'moved'
               if not (w[0]>=2 and w[1]>=10000 or f[0]>=3 and f[1]>=10000):
-                  if r['d1'] and r['d1']>0 and r['prev1']>0 and r['d4']>0 and abs(h[4])<1.5:return 'quiet'
+                  if all((r.get(k) or 0)>0 for k in ('d1','prev1','d4')) and abs(h[4])<1.5:return 'quiet'
                   return 'normal'
-              if w[5] is None:return 'need_trades'
-              if not (w[0]>=2 and w[1]>=10000 and w[5]>0 or f[0]>=3 and f[1]>=10000 and f[5]>0):return 'no_buy'
+              if w[5] is None or f[5] is None:return 'need_trades'
+              if f[5]<=0 or w[5]<=0:return 'no_buy'
+              if not (w[0]>=2 and w[1]>=10000 and w[5]>=.10*w[1] or f[0]>=3 and f[1]>=10000 and f[5]>=.10*f[1]):return 'weak_flow'
               return 'check'
           def scan(job):
               src,s,end=job
@@ -161,6 +184,8 @@ jobs:
                               if len(old)<n:break
                           except Exception:break
                       r=measure(a)
+                  if src=='G' and (s=='VVV' or (r['v24']>=500000 and (abs(r['w60'][4])<1.5 or min(r['p24'],r['p72'] or 0)<=-8))):
+                      r['hour_vol']=[vol(a[-12*i:][:12]) for i in range(1,5)]
                   return dict(r,src=src,s=s,status=classify(r),received=now())
               except Exception as e:return dict(src=src,s=s,status='missing_'+type(e).__name__)
 
@@ -185,6 +210,48 @@ jobs:
                   r['w'+str(n)]=w[:-1]+(d,)
                   r['prev'+str(n)]=window(2*n,n)[1]
               return True
+
+          def hours(r):
+              try:
+                  end=r['end'];s=r['s'];seen={}
+                  for i in range(4):
+                      stop=end-i*3600;start=stop-3600
+                      for page in range(1,5):
+                          if now()-end>600:return
+                          rows=get(G+'trades',currency_pair=s+'_USDT',limit=1000,page=page,**{'from':start,'to':stop-1})
+                          for x in rows:
+                              if start<=float(x['create_time'])<stop and x['side'] in ('buy','sell'):
+                                  seen[x['id']]=(float(x['price'])*float(x['amount']),1 if x['side']=='buy' else -1)
+                          if len(rows)<1000:break
+                      else:return
+                      v=sum(q for q,d in seen.values());expected=r['hour_vol'][i]
+                      if not expected or abs(v/expected-1)>.02:return
+                      r[['d1','prev1','h3','h4'][i]]=sum(q*d for q,d in seen.values());seen.clear()
+                  r['d4']=sum(r[k] for k in ['d1','prev1','h3','h4'])
+              except Exception:errors['hour_gap']+=1
+
+          def coinbase(r):
+              # Coinbase Exchange reports maker side. Only accept complete windows.
+              end=r['end'];s=r['s'];url='https://api.exchange.coinbase.com/products/'+s+'-USD/trades'
+              rows=get(url,limit=1000);seen={}
+              for x in rows:
+                  ts=dt.datetime.fromisoformat(x['time'].replace('Z','+00:00')).timestamp()
+                  if x['side'] not in ('sell','buy'):return
+                  seen[int(x['trade_id'])]=(ts,float(x['price']),float(x['size']),x['side'])
+              if not seen or max(seen)-min(seen)+1!=len(seen):return
+              a=sorted(seen.values())
+              if a[0][0]>end-900 or a[-1][0]<end-60:return
+              x=[row for row in a if end-900<=row[0]<end]
+              if len(x)<5 or x[-1][0]<end-60 or abs(pct(x[-1][1],r['price']))>1:return
+              v=sum(p*q for t,p,q,d in x)
+              if v>=1000:r.update(other15=sum(p*q*(1 if d=='sell' else -1) for t,p,q,d in x),venue='Coinbase USD',otherVol=v)
+
+          def grade(r):
+              d=r.get('other15');v=r.get('otherVol') or 0
+              if d is not None and d<0:return 'conflict'
+              if (mapped(r['s']) and d is not None and d>0 and v>=1000 and d>=.05*v and
+                  (r.get('prev15') or 0)>0 and (r.get('prev5') or 0)>0 and r['w15'][5]>0 and r['w5'][5]>0 and now()-r['end']<=900):return 'green'
+              return 'yellow'
 
           def depth(r):
               s=r['s'];b=r['src']=='B'
@@ -228,12 +295,15 @@ jobs:
                   if not depth(r):return 'depth_fail'
                   if 'avg7' not in r:return 'short_history'
                   if r['w15'][0]<3 and r['w5'][0]<2:return 'no_ratio'
-                  if other and other.get('end')==r['end'] and abs(pct(other['price'],r['price']))<=1:
+                  if other and other.get('end')==r['end'] and mapped(r['s']):
+                      if abs(pct(other['price'],r['price']))>1 or other.get('status')=='late':return 'conflict'
                       if other['src']=='G' and other['w15'][5] is None:gateflow(other)
-                      r['other15']=other['w15'][5]
-                      if (r['other15'] or 0)<-.2*other['w15'][1]:return 'conflict'
+                      r.update(other15=other['w15'][5],otherVol=other['w15'][1],venue='Gate' if other['src']=='G' else 'Binance')
+                  if mapped(r['s']) and r.get('other15') is None:
+                      try:coinbase(r)
+                      except Exception:errors['coinbase_gap']+=1
                   futures(r)
-                  return 'yellow'
+                  return grade(r)
               except Exception:return 'verification_gap'
           def dex(end):
               rows=[]
@@ -262,8 +332,18 @@ jobs:
                       if len(m)<289 or m[-1][0]!=end-300 or any(y[0]-x[0]!=300 for x,y in zip(m,m[1:])):raise ValueError()
                       r=measure(m)
                       if abs(pct(float(q['priceUsd']),r['price']))>3:continue
-                      rows.append(dict(r,chain=chain,pool=addr,token=token('base'),pair=a['name'],liq=liq,received=now(),
-                                       status='security_unverified',screen=classify(r)))
+                      risk=[];base=token('base')
+                      try:
+                          if chain=='solana':
+                              report=get('https://api.rugcheck.xyz/v1/tokens/'+base+'/report/summary')
+                              risk=[x.get('name','unknown') for x in report['risks'] if x.get('level')=='danger']
+                          else:
+                              cid={'base':8453,'ethereum':1,'bsc':56,'arbitrum':42161,'polygon':137}[chain]
+                              sec=get('https://api.gopluslabs.io/api/v1/token_security/'+str(cid),contract_addresses=base)['result'][base.lower()]
+                              risk=[k for k in ('is_honeypot','is_mintable','is_blacklisted','transfer_pausable','cannot_sell_all','hidden_owner','is_proxy') if str(sec.get(k))=='1']
+                      except Exception:errors['security_gap']+=1
+                      rows.append(dict(r,chain=chain,pool=addr,token=base,pair=a['name'],liq=liq,received=now(),risks=risk,
+                                       status='risk_excluded' if risk else 'security_unverified',screen=classify(r)))
                   except Exception as e:rows.append(dict(chain=chain,status='missing_'+type(e).__name__))
               return rows
 
@@ -319,13 +399,15 @@ jobs:
           def stamp(r):
               w,f,h=r['w5'],r['w15'],r['w60']
               def val(k):return 'N/A' if r.get(k) is None else f'{r[k]:+.3f}'
-              return (f"🟡 {r['s']}/USDT • {'Binance' if r['src']=='B' else 'Gate'} • {r['price']:.10g} USDT (kapanış)\n"
+              badge='🟢' if r['status']=='green' else '🟡'
+              return (f"{badge} {r['s']}/USDT • {'Binance' if r['src']=='B' else 'Gate'} • {r['price']:.10g} USDT (kapanış)\n"
                       f"{tsi(r['end'])} TSİ • 15dk {f[4]:+.2f}% • 1sa {h[4]:+.2f}% • 24sa {r['p24']:+.2f}%\n"
                       f"5/15/60dk önceki 7g medyanına göre {w[0]:.1f}× / {f[0]:.1f}× / {h[0]:.1f}×\n"
                       f"5/15dk hacim {w[1]:,.0f} / {f[1]:,.0f} • net {w[5]:+,.0f} / {f[5]:+,.0f} USDT\n"
                       f"±%1 alış/satış {r['bids']:,.0f}/{r['asks']:,.0f} • spread %{r['spread']:.2f}\n"
                       f"Diğer borsa aynı sembol 15dk net {val('other15')} • OI 1/4sa %{val('oi1')}/%{val('oi4')}\n"
-                      "Ön uyarı. Balina, haber ve bağımsız kimlik teyidi eksik.")
+                      f"Teyit kaynağı {r.get('venue','N/A')} • 1/4sa spot net {val('d1')}/{val('d4')} USDT\n"
+                      + ('İki borsada spot alım. Haber ve balina teyidi yok.' if r['status']=='green' else 'Ön uyarı. Bağımsız teyit yetersiz.'))
           def recent(db,mode,s,t):
               return db.execute('SELECT 1 FROM alerts WHERE mode=? AND s=? AND sent>?',(mode,s,t-86400)).fetchone()
           def rank(r):
@@ -361,6 +443,9 @@ jobs:
               observed={};jobs=[];allrows=[];by={}
               with ThreadPoolExecutor(10) as pool:
                   dexjob=pool.submit(dex,end)
+                  assets.clear()
+                  try:assets.update({x['currency']:x for x in get(G+'currencies')})
+                  except Exception:errors['asset_metadata_gap']+=1
                   for src in ['B','G']:
                       try:market=universe(src)
                       except Exception:errors[src+'_unavailable']+=1;continue
@@ -369,6 +454,8 @@ jobs:
                           status=''
                           if not symbol_ok(s):status='excluded'
                           elif s not in market:status='not_listed'
+                          elif s!='BTC' and (src=='G' or s in assets) and not safe_asset(assets.get(s)):status='excluded_metadata'
+                          elif s!='BTC' and s not in assets:status='unknown_asset'
                           elif mode=='test' and s not in WATCH:status='test_skip'
                           elif market[s][0]<400000 and s not in WATCH:status='low_turnover'
                           elif market[s][2] and not 0<=now()-market[s][2]<=900:status='stale_ticker'
@@ -378,6 +465,10 @@ jobs:
                   for r in pool.map(scan,jobs):
                       allrows.append(r);by[r['src'],r['s']]=r
                   dx=dexjob.result()
+              pool4=[r for r in allrows if 'hour_vol' in r and r['status']!='late']
+              pool4.sort(key=lambda x:(x['s']!='VVV',x['s'] not in WATCH,x['status']!='need_trades',-x['v24']))
+              with ThreadPoolExecutor(4) as executor:list(executor.map(hours,pool4[:18]))
+              for r in pool4[:18]:r['status']=classify(r)
               eligible=[]
               for r in allrows:
                   if 'end' not in r:continue
@@ -398,7 +489,7 @@ jobs:
               for r in eligible[40:]:r['status']='verification_budget'
               used=db.execute("SELECT count(*) FROM alerts WHERE mode=? AND sent>?",(mode,now()-3600)).fetchone()[0]
               selected=[]
-              for r in sorted([r for r in eligible if r['status']=='yellow'],key=rank,reverse=True):
+              for r in sorted([r for r in eligible if r['status'] in ('green','yellow')],key=lambda x:(x['status']=='green',rank(x)),reverse=True):
                   if recent(db,mode,r['s'],now()):r['status']='cooldown'
                   elif any(a['s']==r['s'] for a in selected):r['status']='duplicate'
                   elif used+len(selected)>=3:r['status']='cap'
@@ -408,12 +499,24 @@ jobs:
               valid=sum('end' in r for r in allrows)
               counts=Counter(r['status'] for r in allrows)
               totals={src:sum(r['src']==src and 'end' in r for r in allrows) for src in ('B','G')}
-              summary=(f"Radar V3 • {mode} • {tsi(end)} TSİ\n"
+              summary=(f"Radar V4 • {mode} • {tsi(end)} TSİ\n"
                        f"Binance {totals['B']} • Gate {totals['G']} • mum verisi {valid}/{len(jobs)}\n"
                        f"Geç {counts['late']} • sessiz {counts['quiet']} • toparlanma inceleme {counts['recovery_review']}\n"
                        f"DEX {sum(x.get('total',0) for x in dx)} havuz, yalnız inceleme. "
                        f"{'Geçmiş yok. ' if fresh else ''}Eksik kaynaklar raporda.")
-              if errors:summary+='\nVeri eksikleri: '+', '.join(list(errors)[:4])
+              fresh_count=sum(0<=now()-x['end']<=900 for x in allrows if 'end' in x)
+              summary+=f"\nTaze {fresh_count}/{len(jobs)} • ürün filtresi {counts['excluded_metadata']+counts['excluded']+counts['unknown_asset']} • Gate 4sa {sum(x.get('d4') is not None for x in pool4)}/{len(pool4)}"
+              for x in [by.get(('G','VVV')) or by.get(('B','VVV'))]:
+                  if x and 'end' in x:
+                      def fmt(v):return f'{v:+,.0f}' if v is not None else 'N/A'
+                      summary+=f"\nVVV {x['src']} {x['price']} USDT • 1/4sa net {fmt(x.get('d1'))}/{fmt(x.get('d4'))} • {x['status']}"
+                      summary+=f" • önceki 1sa {fmt(x.get('prev1'))} • 5/15dk {x['w5'][0]:.1f}x/{x['w15'][0]:.1f}x"
+                      if mode=='shadow':summary+='\n'+str({k:x.get(k) for k in ['w5','w15','w60','p24','vs_btc15','venue','other15','bids','asks','spread','prev5','prev15','avg7','v24']})
+                  else:summary+='\nVVV veri yok'
+              if mode=='shadow':
+                  summary+='\n'+str({src:[sum(j[0]==src for j in jobs),sum(t['src']==src and 'end' in t and 0<=now()-t['end']<=900 for t in allrows)] for src in ['B','G']})
+                  summary+='\n'+'\n'.join(map(stamp,selected))
+              if errors:summary+='\nVeri eksikleri: '+', '.join(list(errors)[:6])
               if not valid:summary+='\nUYARI: CEX verisi alınamadı.'
               elif not selected:summary+='\nTaranabilen kapsamda güvenilir erken sinyal yok.'
               if mode!='test':
@@ -461,6 +564,21 @@ jobs:
               a=series();a[-1]=(T-300,1,1.02,1,1.01,16000,5000)
               return a
           class Test(unittest.TestCase):
+              def test_metadata(self):
+                  for s in ['AMDG','ANTG','AMZNG','GOOGLB','USDY','RWUSD']:self.assertFalse(r.symbol_ok(s))
+                  for x in [{},{'name':'Other','category':['stocks']},{'name':'New','tokenized_security_info':{'underlying':'NEW'}}]:self.assertFalse(r.safe_asset(x))
+                  self.assertTrue(r.safe_asset({'name':'Venice Token'}))
+                  self.assertTrue(r.safe_asset(dict(currency='PNUT',name='Peanut the Squirrel',tokenized_security_info=dict(underlying='PNUT'))))
+                  self.assertFalse(r.safe_asset(dict(currency='ABCG',name='Example',tokenized_security_info=dict(underlying='ABC',isin='TEST'))))
+              def test_mixed(self):
+                  x=r.measure(spike());x['w5']=(5.7,20375,0,0,0,24);x['w15']=(3.2,44731,0,0,0,-7025)
+                  self.assertEqual(r.classify(x),'no_buy')
+                  x['w15']=(1,44731,0,0,0,100);self.assertEqual(r.classify(x),'weak_flow')
+              def test_confirm(self):
+                  with patch.dict(r.assets,{'VVV':{'name':'Venice Token'}}):
+                      x=dict(r.measure(spike()),s='VVV',end=r.now(),otherVol=5000,other15=500)
+                      self.assertEqual(r.grade(x),'green');x['end']-=901;self.assertEqual(r.grade(x),'yellow')
+                      x['other15']=-5;self.assertEqual(r.grade(x),'conflict')
               def test_universe(self):
                   for x in ['TQQQB','QQQB','CRCLB','BTC3L','USDC','X/USDT']:self.assertFalse(r.symbol_ok(x))
                   for x in ['PNUT','SI','BTW','CHZ','ONDO','BCH']:self.assertTrue(r.symbol_ok(x))
@@ -494,6 +612,7 @@ jobs:
                       self.assertEqual(r.verify(dict(r.measure(spike()),src='G',s='SI'),None),'partial_trades')
               def test_pipeline(self):
                   def fake(url,**kw):
+                      if url.endswith('currencies'):return [dict(currency=s,name=s) for s in ['SI','PNUT','ONDO','BTW']]
                       if url.endswith('depth'):return {'bids':[[1.009,9000]],'asks':[[1.011,9000]]}
                       raise ValueError()
                   def hist(src,s,end,n=1000,step=300):
