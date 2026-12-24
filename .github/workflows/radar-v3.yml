@@ -48,14 +48,18 @@ jobs:
           lock=threading.Lock()
           assets={}
           def safe_asset(x):
-              if not x or x.get('trade_disabled') or x.get('delisted') or any(str(z or '').strip() for z in (x.get('tokenized_security_info') or {}).values()):return False
+              if not x or x.get('trade_disabled') or x.get('delisted')  :return False
+              info=x.get('tokenized_security_info') or {}
+              if not isinstance(info,dict) or info.get('isin') or info.get('current_multiplier'):return False
+              s=x.get('currency','');under=info.get('underlying')
+              if under and under!=s and not (s=='ONDO' and x.get('name')=='Ondo Finance' and under=='ON'):return False
               cats=x.get('category') or []
-              if any(str(k).lower() in {'stocks','stock','metals','indices','forex','commodities','etf','stablecoin','stablecoins','leveraged'} for k in cats):return False
+              if any(('stock' in str(k).lower() and not (k=='ondo-stocks' and s=='ONDO' and x.get('name')=='Ondo Finance')) or str(k).lower() in {'stocks','stock','metals','indices','forex','commodities','etf','stablecoin','stablecoins','leveraged'} for k in cats):return False
               name=(x.get('name') or '').strip().lower()
-              return bool(name or (x.get('currency') in confirmed and x.get('chains'))) and not re.search(r'\b(stock|leveraged|shares?|etf|xstocks?|bstocks?|stablecoin|gold|silver|treasuries|tokenized|tokenised|perpetual)\b|[235]x (long|short)',name)
+              return bool(name) and not re.search(r'\b(stock|leveraged|shares?|etf|xstocks?|bstocks?|stablecoin|gold|silver|treasuries|tokenized|tokenised|perpetual)\b|[235]x (long|short)',name)
           # Only known cross-venue mappings qualify for independent confirmation.
           confirmed={'VVV':'venice','ONDO':'ondo','CHZ':'chiliz','BCH':'bitcoin cash','TIA':'celestia','ORCA':'orca','PNUT':'peanut','ZRO':'layerzero','MEME':'memecoin','PYTH':'pyth','TRB':'tellor','POL':'polygon','EUL':'euler'}
-          def mapped(s):return s in confirmed and confirmed[s] in (assets.get(s,{}).get('name') or '').lower()
+          def mapped(s):return s in confirmed and confirmed[s] in assets.get(s,{}).get('name','').lower()
           next_req=defaultdict(float)
           blocked=set()
           errors=Counter()
@@ -161,7 +165,7 @@ jobs:
               if min(r['p24'],r['p72'] or 0)<=-8 and h[4]<0 and r['p4']<0 and all((r[k] or 0)>0 for k in ('d1','prev1')):return 'recovery_check'
               if abs(f[4])>3:return 'moved'
               if not (w[0]>=2 and w[1]>=10000 or f[0]>=3 and f[1]>=10000):
-                  if r['d1'] and r['d1']>0 and r['prev1']>0 and r['d4']>0 and abs(h[4])<1.5:return 'quiet'
+                  if all((r.get(k) or 0)>0 for k in ('d1','prev1','d4')) and abs(h[4])<1.5:return 'quiet'
                   return 'normal'
               if w[5] is None or f[5] is None:return 'need_trades'
               if f[5]<=0 or w[5]<=0:return 'no_buy'
@@ -501,16 +505,17 @@ jobs:
                        f"DEX {sum(x.get('total',0) for x in dx)} havuz, yalnız inceleme. "
                        f"{'Geçmiş yok. ' if fresh else ''}Eksik kaynaklar raporda.")
               fresh_count=sum(0<=now()-x['end']<=900 for x in allrows if 'end' in x)
-              if mode=='shadow':
-                  for a in ('ONDO','VVV','AMDG','PNUT','CHZ'):
-                      row=assets.get(a,{})
-                      summary+='\n'+a+' '+str({k:row.get(k) for k in ['name','trade_disabled','delisted','tokenized_security_info','category']})[:280]
               summary+=f"\nTaze {fresh_count}/{len(jobs)} • ürün filtresi {counts['excluded_metadata']+counts['excluded']+counts['unknown_asset']} • Gate 4sa {sum(x.get('d4') is not None for x in pool4)}/{len(pool4)}"
               for x in [by.get(('G','VVV')) or by.get(('B','VVV'))]:
                   if x and 'end' in x:
                       def fmt(v):return f'{v:+,.0f}' if v is not None else 'N/A'
                       summary+=f"\nVVV {x['src']} {x['price']} USDT • 1/4sa net {fmt(x.get('d1'))}/{fmt(x.get('d4'))} • {x['status']}"
+                      summary+=f" • önceki 1sa {fmt(x.get('prev1'))} • 5/15dk {x['w5'][0]:.1f}x/{x['w15'][0]:.1f}x"
+                      if mode=='shadow':summary+='\n'+str({k:x.get(k) for k in ['w5','w15','w60','p24','vs_btc15','venue','other15','bids','asks','spread','prev5','prev15','avg7','v24']})
                   else:summary+='\nVVV veri yok'
+              if mode=='shadow':
+                  summary+='\n'+str({src:[sum(j[0]==src for j in jobs),sum(t['src']==src and 'end' in t and 0<=now()-t['end']<=900 for t in allrows)] for src in ['B','G']})
+                  summary+='\n'+'\n'.join(map(stamp,selected))
               if errors:summary+='\nVeri eksikleri: '+', '.join(list(errors)[:6])
               if not valid:summary+='\nUYARI: CEX verisi alınamadı.'
               elif not selected:summary+='\nTaranabilen kapsamda güvenilir erken sinyal yok.'
@@ -563,6 +568,8 @@ jobs:
                   for s in ['AMDG','ANTG','AMZNG','GOOGLB','USDY','RWUSD']:self.assertFalse(r.symbol_ok(s))
                   for x in [{},{'name':'Other','category':['stocks']},{'name':'New','tokenized_security_info':{'underlying':'NEW'}}]:self.assertFalse(r.safe_asset(x))
                   self.assertTrue(r.safe_asset({'name':'Venice Token'}))
+                  self.assertTrue(r.safe_asset(dict(currency='PNUT',name='Peanut the Squirrel',tokenized_security_info=dict(underlying='PNUT'))))
+                  self.assertFalse(r.safe_asset(dict(currency='ABCG',name='Example',tokenized_security_info=dict(underlying='ABC',isin='TEST'))))
               def test_mixed(self):
                   x=r.measure(spike());x['w5']=(5.7,20375,0,0,0,24);x['w15']=(3.2,44731,0,0,0,-7025)
                   self.assertEqual(r.classify(x),'no_buy')
